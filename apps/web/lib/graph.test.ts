@@ -138,6 +138,13 @@ describe("findShortestPath", () => {
     const path = findShortestPath(nodes, edges, "cancer", "isolated");
     expect(path).toBeNull();
   });
+
+  it("follows typed edges forward and allows co-occurrence links both ways", () => {
+    expect(findShortestPath(nodes, edges, "fastapi", "python")).toBeNull();
+    const cooccurrence = { ...edges[2], relationship_type: "co_occurs_with" };
+    expect(findShortestPath(nodes, [cooccurrence], "fastapi", "python")?.steps[0].edgeId).toBe(cooccurrence.id);
+    expect(findShortestPath(nodes, [cooccurrence], "python", "fastapi")?.totalHops).toBe(1);
+  });
 });
 
 describe("deriveClusterTopics", () => {
@@ -174,6 +181,15 @@ describe("deriveClusterTopics", () => {
 });
 
 describe("concentricLayout", () => {
+  it.each([1, 2, 3])("assigns distinct positions to %i nodes", (count) => {
+    const nodes = Array.from({ length: count }, (_, index) => ({
+      id: String(index), label: String(index), document_count: 1, total_occurrences: 1,
+    }));
+    const positioned = concentricLayout(nodes, []);
+    expect(positioned[0]).toMatchObject({ x: 480, y: 320 });
+    expect(new Set(positioned.map(({ x, y }) => `${x},${y}`)).size).toBe(count);
+  });
+
   it("positions nodes deterministically with hubs closer to center", () => {
     const nodes: GraphNode[] = [
       { id: "hub", label: "central hub", document_count: 2, total_occurrences: 15 },

@@ -24,3 +24,5 @@ class Workspace(Base):
     last_active_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    lease_id: Mapped[UUID | None] = mapped_column(Uuid)

@@ -2036,6 +2036,18 @@ button, input, select, textarea {
   justify-content: center;
   height: 100vh;
   background-color: var(--shell-bg);
+  gap: 0.75rem;
+}
+
+.workspace-connection-status {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 1rem;
+  border-bottom: 1px solid var(--shell-border);
+  background-color: var(--shell-surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 0.78rem;
 }
 
 .status {

@@ -31,7 +31,7 @@ Nodesh uses classical NLP and graph algorithms. It does not call an LLM, generat
 | **Concept inspector** | Read extractive summaries, occurrence counts, source filenames, and connected concepts. |
 | **Relationship evidence** | Select a connection to inspect supporting text and association metrics. |
 | **Topics and bridges** | Explore automatically grouped concepts and highlight ideas that connect different parts of the graph. |
-| **Connection paths** | Find the shortest path between two concepts and inspect the evidence along the way. |
+| **Connection paths** | Find the shortest path by following directed edges forward and co-occurrence links either way. Inspect the evidence along the way. |
 | **Document comparison** | Compare shared and unique concepts, with pairwise Jaccard overlap. |
 | **Manual merging** | Review likely aliases and merge duplicate concepts without modifying source files. |
 | **Search and filters** | Find concepts, focus on a document, adjust connection strength, and control label density. |
@@ -59,11 +59,11 @@ The extractor normalizes English words, removes stop words, and identifies keywo
 
 ### 3. Build connections
 
-Concepts appearing within 35 words of one another in the same context block become relationship candidates. PMI and normalized PMI measure their statistical association; negatively associated pairs are pruned when enough context blocks exist. Pattern-based rules suggest labels such as `uses`, `built_with`, or `part_of`.
+Concepts appearing near one another become relationship candidates. PMI and normalized PMI measure their statistical association. The analysis prunes negatively associated co-occurrences when there are enough context blocks. Sentence patterns can produce directed relationships such as `uses`, `built_with`, or `part_of`. A pair of concepts can have multiple relationships when the documents support different types or directions.
 
 ### 4. Surface evidence
 
-TextRank ranks relevant source sentences to build short extractive concept summaries. Relationship inspectors retrieve snippets where the connected concepts occur together.
+TextRank ranks relevant source sentences to build short extractive concept summaries. Relationship inspectors show the source passage that supported each relationship.
 
 ### 5. Make the graph explorable
 
@@ -160,8 +160,9 @@ npm run build:web
 
 **The hosted app processes documents on the server.** It makes no external AI calls, but uploads and extracted text are sent to the Nodesh API. Running both services locally keeps that processing on your own machine.
 
-- No account is required. A random workspace ID in browser local storage enables return visits; anyone with that ID can access its workspace.
-- Closing the tab or clearing browser storage does **not** delete server data. Use **Delete workspace** to remove its records and source files.
+- No account is required. The tab stores a random workspace ID and a snapshot of document metadata, concepts, and the graph. A refresh can show the cached graph while reconnecting. Anyone with the ID can access the active workspace.
+- New workspaces expire about **2 minutes** after a delivered tab-close signal, or **30 minutes** after the last renewal if the signal is lost. The API removes expired records and files on its next cleanup pass while the service is running. Use **Delete workspace** for immediate removal.
+- Workspaces created before session expiry was introduced keep their existing manual deletion behavior and browser-local cache.
 - Current formats are PDF, DOCX, TXT, Markdown, and CSV. Pasted-text ingestion is not implemented.
 - Scanned PDFs require OCR, which is not currently supported. DOCX extraction reads paragraphs; table content is not included.
 - Default extraction limits are the first **50 PDF pages** and **300,000 characters** per document. Longer content is truncated.

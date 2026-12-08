@@ -1,6 +1,7 @@
 import type { WorkspaceConcept } from "./concepts";
 import type { ConceptRelationship } from "./relationships";
 import type { KnowledgeGraph } from "./graph";
+import { WorkspaceRequestError } from "./workspace";
 
 export type AnalysisResult = {
   documents_analyzed: number;
@@ -23,7 +24,7 @@ export async function analyzeWorkspace({
     { method: "POST" },
   );
   if (!response.ok) {
-    throw new Error(`Analyze request failed with status ${response.status}`);
+    throw new WorkspaceRequestError("Analyze request failed", response.status);
   }
   return response.json() as Promise<AnalysisResult>;
 }

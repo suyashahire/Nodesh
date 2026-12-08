@@ -1,3 +1,5 @@
+import { WorkspaceRequestError } from "./workspace";
+
 export type WorkspaceConcept = {
   id: string;
   name: string;
@@ -17,7 +19,7 @@ function conceptsUrl(apiBaseUrl: string, workspaceId: string): string {
 
 async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
-    throw new Error(`Concept request failed with status ${response.status}`);
+    throw new WorkspaceRequestError("Concept request failed", response.status);
   }
   return response.json() as Promise<T>;
 }

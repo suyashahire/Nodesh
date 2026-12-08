@@ -1,3 +1,5 @@
+import { WorkspaceRequestError } from "./workspace";
+
 export type GraphNode = {
   id: string;
   label: string;
@@ -169,7 +171,9 @@ export function findShortestPath(
 
   for (const edge of edges) {
     adj.get(edge.source)?.push({ neighborId: edge.target, edge });
-    adj.get(edge.target)?.push({ neighborId: edge.source, edge });
+    if (edge.relationship_type === "co_occurs_with") {
+      adj.get(edge.target)?.push({ neighborId: edge.source, edge });
+    }
   }
 
   const queue: string[] = [startNodeId];
@@ -358,7 +362,7 @@ export function concentricLayout(
     const count = ringNodes.length;
     if (count === 0) continue;
 
-    if (radius === 0 || count === 1) {
+    if (radius === 0) {
       result.push({
         ...ringNodes[0],
         x: centerX,
@@ -394,7 +398,7 @@ export async function getKnowledgeGraph({
     `${apiBaseUrl.replace(/\/$/, "")}/api/v1/workspaces/${workspaceId}/graph`,
   );
   if (!response.ok) {
-    throw new Error(`Graph request failed with status ${response.status}`);
+    throw new WorkspaceRequestError("Graph request failed", response.status);
   }
   return response.json() as Promise<KnowledgeGraph>;
 }

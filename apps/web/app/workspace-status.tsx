@@ -1,45 +1,51 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 
 import { analyzeWorkspace } from "../lib/analyze";
+import { listConcepts, mergeConcepts } from "../lib/concepts";
+import { deleteDocument, getDocumentComparison, listDocuments, uploadDocument } from "../lib/documents";
+import { getKnowledgeGraph } from "../lib/graph";
 import {
-  deleteDocument,
-  getDocumentComparison,
-  listDocuments,
-  type StoredDocument,
-  uploadDocument,
-  type WorkspaceDocumentComparison,
-} from "../lib/documents";
-import {
-  listConcepts,
-  type WorkspaceConcept,
-} from "../lib/concepts";
-import {
-  formatPredicate,
-  getPredicateClass,
-  listRelationships,
-  type ConceptRelationship,
-} from "../lib/relationships";
-import { KnowledgeGraphView } from "./knowledge-graph";
-import {
-  findBridgeConceptIds,
-  getKnowledgeGraph,
-  type KnowledgeGraph,
-} from "../lib/graph";
-import {
+  createPageLeaseId,
   deleteWorkspace,
-  getWorkspaceStats,
+  releaseWorkspaceLease,
+  renewWorkspaceLease,
   resumeOrCreateWorkspace,
   WORKSPACE_STORAGE_KEY,
+  WorkspaceRequestError,
   type Workspace,
-  type WorkspaceStats,
 } from "../lib/workspace";
+import {
+  clearWorkspaceSnapshot,
+  forgetWorkspace,
+  readWorkspaceSnapshot,
+  safeStorage,
+  workspaceHasExpired,
+  workspaceStorage,
+  writeWorkspaceSnapshot,
+  type WorkspaceData,
+} from "../lib/workspace-cache";
+import { KnowledgeGraphView } from "./knowledge-graph";
 
 type WorkspaceState =
   | { kind: "loading" }
+  | { kind: "error" }
   | { kind: "ready"; workspace: Workspace }
-  | { kind: "error" };
+  | { kind: "reconnecting"; workspace: Workspace };
+
+const fetchFresh: typeof fetch = (input, init) => window.fetch(input, { ...init, cache: "no-store" });
+
+async function fetchWorkspaceData(apiBaseUrl: string, workspaceId: string): Promise<WorkspaceData> {
+  const request = { apiBaseUrl, fetchImplementation: fetchFresh, workspaceId };
+  const [documents, concepts, graph, comparison] = await Promise.all([
+    listDocuments(request),
+    listConcepts(request),
+    getKnowledgeGraph(request),
+    getDocumentComparison(request).catch(() => null),
+  ]);
+  return { documents, concepts, graph, comparison };
+}
 
 function humanSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -67,12 +73,19 @@ function getFileFormat(filename: string): string {
 
 export function WorkspaceStatus() {
   const [state, setState] = useState<WorkspaceState>({ kind: "loading" });
-  const [documents, setDocuments] = useState<StoredDocument[] | null>(null);
-  const [concepts, setConcepts] = useState<WorkspaceConcept[] | null>(null);
-  const [relationships, setRelationships] = useState<ConceptRelationship[] | null>(null);
-  const [graph, setGraph] = useState<KnowledgeGraph | null>(null);
-  const [stats, setStats] = useState<WorkspaceStats | null>(null);
-  const [comparison, setComparison] = useState<WorkspaceDocumentComparison | null>(null);
+  const [data, setData] = useState<WorkspaceData | null>(null);
+  const [connectionError, setConnectionError] = useState(false);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
+  const [isMutating, setIsMutating] = useState(false);
+  const workspaceRef = useRef<Workspace | null>(null);
+  const dataRef = useRef<WorkspaceData | null>(null);
+  const leaseIdRef = useRef<string | null>(null);
+  const connectionEpoch = useRef(0);
+  const mutationRef = useRef(false);
+  const documents = data?.documents ?? null;
+  const concepts = data?.concepts ?? null;
+  const graph = data?.graph ?? null;
+  const comparison = data?.comparison ?? null;
   const [isComparisonOpen, setIsComparisonOpen] = useState(false);
   const [activeDocFilter, setActiveDocFilter] = useState<{ id: string; name: string } | "shared" | null>(null);
 
@@ -100,7 +113,6 @@ export function WorkspaceStatus() {
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isDeletingWorkspace, setIsDeletingWorkspace] = useState(false);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
-  const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
   const [isColdStarting, setIsColdStarting] = useState(false);
 
   // Cold start timer for free tier instances
@@ -115,294 +127,341 @@ export function WorkspaceStatus() {
     return () => clearTimeout(timer);
   }, [state.kind]);
 
-  // Client-side cache hydration (stale-while-revalidate for instant load)
-  useEffect(() => {
-    try {
-      const storedId = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
-      if (storedId) {
-        const cachedGraphStr = window.localStorage.getItem(`nodesh.cache.graph.${storedId}`);
-        const cachedDocsStr = window.localStorage.getItem(`nodesh.cache.docs.${storedId}`);
-        if (cachedGraphStr) {
-          const parsed = JSON.parse(cachedGraphStr);
-          if (parsed && Array.isArray(parsed.nodes) && parsed.nodes.length > 0) {
-            setGraph(parsed);
-          }
-        }
-        if (cachedDocsStr) {
-          const parsedDocs = JSON.parse(cachedDocsStr);
-          if (Array.isArray(parsedDocs)) {
-            setDocuments(parsedDocs);
-          }
-        }
-      }
-    } catch {
-      // Ignore cache read errors
-    }
-  }, []);
-
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
-  // Bridge concept detection
-  const bridgeNodeIds = useMemo(() => {
-    if (!graph || graph.nodes.length === 0 || graph.edges.length === 0) {
-      return new Set<string>();
+  const applyData = useCallback((workspace: Workspace, nextData: WorkspaceData, cache = true) => {
+    dataRef.current = nextData;
+    setData(nextData);
+    if (cache) writeWorkspaceSnapshot(workspaceStorage(workspace), workspace, nextData);
+  }, []);
+
+  const forgetCurrentWorkspace = useCallback((workspaceId: string) => {
+    forgetWorkspace(safeStorage("sessionStorage"), workspaceId);
+    forgetWorkspace(safeStorage("localStorage"), workspaceId);
+    if (workspaceRef.current?.id === workspaceId) {
+      workspaceRef.current = null;
+      leaseIdRef.current = null;
+      dataRef.current = null;
+      setData(null);
+      setState({ kind: "loading" });
+      setIsComparisonOpen(false);
+      setActiveDocFilter(null);
+      setAnalysisError(null);
     }
-    return findBridgeConceptIds(graph.nodes, graph.edges);
-  }, [graph]);
+  }, []);
 
-  // Load or create workspace
+  const reconnect = useCallback(() => {
+    connectionEpoch.current += 1;
+    const workspace = workspaceRef.current;
+    setState(workspace && dataRef.current ? { kind: "reconnecting", workspace } : { kind: "loading" });
+    setConnectionError(false);
+    setConnectionAttempt((attempt) => attempt + 1);
+  }, []);
+
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
+    const sessionStorage = safeStorage("sessionStorage");
+    const localStorage = safeStorage("localStorage");
+    const storedId = sessionStorage.getItem(WORKSPACE_STORAGE_KEY);
+    const legacyId = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    const candidateId = storedId ?? legacyId;
+    const snapshot = candidateId && readWorkspaceSnapshot(storedId ? sessionStorage : localStorage, candidateId);
+    if (snapshot && workspaceRef.current?.id !== snapshot.workspace.id) {
+      workspaceRef.current = snapshot.workspace;
+      applyData(snapshot.workspace, snapshot.data, false);
+      setState({ kind: "reconnecting", workspace: snapshot.workspace });
+    }
 
-    resumeOrCreateWorkspace({
-      apiBaseUrl,
-      fetchImplementation: window.fetch.bind(window),
-      storage: window.localStorage,
-    })
-      .then((workspace) => {
-        if (active) setState({ kind: "ready", workspace });
-      })
-      .catch(() => {
-        if (active) setState({ kind: "error" });
-      });
+    // Defer the request so a development Strict Mode remount can cancel it first.
+    async function connect() {
+      if (controller.signal.aborted) return;
+      let workspace: Workspace | undefined;
+      try {
+        workspace = await resumeOrCreateWorkspace({
+          apiBaseUrl,
+          fetchImplementation: (input, init) => fetchFresh(input, { ...init, signal: controller.signal }),
+          storage: sessionStorage,
+          legacyStorage: localStorage,
+          onMissing: forgetCurrentWorkspace,
+        });
+        if (controller.signal.aborted) return;
 
-    return () => {
-      active = false;
-    };
-  }, [apiBaseUrl]);
-
-  // Load initial workspace data
-  useEffect(() => {
-    if (state.kind !== "ready") return;
-    const wsId = state.workspace.id;
-    let active = true;
-
-    Promise.all([
-      listDocuments({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }),
-      listConcepts({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }),
-      listRelationships({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }),
-      getKnowledgeGraph({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }),
-      getWorkspaceStats({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }).catch(() => null),
-      getDocumentComparison({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }).catch(() => null),
-    ])
-      .then(([docs, concs, rels, grph, st, comp]) => {
-        if (!active) return;
-        setDocuments(docs);
-        setConcepts(concs);
-        setRelationships(rels);
-        setGraph(grph);
-        if (st) setStats(st);
-        if (comp) setComparison(comp);
-
-        try {
-          if (grph && Array.isArray(grph.nodes) && grph.nodes.length > 0) {
-            window.localStorage.setItem(`nodesh.cache.graph.${wsId}`, JSON.stringify(grph));
-          }
-          if (docs && Array.isArray(docs) && docs.length > 0) {
-            window.localStorage.setItem(`nodesh.cache.docs.${wsId}`, JSON.stringify(docs));
-          }
-        } catch {
-          // Ignore quota errors
+        if (workspace.expires_at) {
+          const leaseId = createPageLeaseId();
+          workspace = await renewWorkspaceLease(apiBaseUrl, workspace.id, leaseId, "resume", controller.signal);
+          if (controller.signal.aborted) return;
+          sessionStorage.setItem(WORKSPACE_STORAGE_KEY, workspace.id);
+          forgetWorkspace(localStorage, workspace.id);
+          leaseIdRef.current = leaseId;
+        } else {
+          localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace.id);
+          forgetWorkspace(sessionStorage, workspace.id);
+          leaseIdRef.current = null;
         }
-      })
-      .catch(() => {
-        if (active) setAnalysisError("Could not load workspace data.");
-      });
 
+        if (workspaceRef.current?.id !== workspace.id) {
+          dataRef.current = null;
+          setData(null);
+        }
+        workspaceRef.current = workspace;
+        const fresh = await fetchWorkspaceData(apiBaseUrl, workspace.id);
+        if (controller.signal.aborted) return;
+        applyData(workspace, fresh);
+        setConnectionError(false);
+        setState({ kind: "ready", workspace });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (workspace && error instanceof WorkspaceRequestError && error.status === 404) {
+          forgetCurrentWorkspace(workspace.id);
+          reconnect();
+          return;
+        }
+        const cachedWorkspace = workspaceRef.current;
+        setConnectionError(true);
+        setState(cachedWorkspace && dataRef.current
+          ? { kind: "reconnecting", workspace: cachedWorkspace }
+          : { kind: "error" });
+      }
+    }
+
+    void Promise.resolve().then(connect);
+    return () => controller.abort();
+  }, [apiBaseUrl, applyData, connectionAttempt, forgetCurrentWorkspace, reconnect]);
+
+  useEffect(() => {
+    function handlePageHide() {
+      const workspace = workspaceRef.current;
+      if (workspace?.expires_at && leaseIdRef.current) {
+        releaseWorkspaceLease(apiBaseUrl, workspace.id, leaseIdRef.current);
+      }
+    }
+    function handlePageShow(event: PageTransitionEvent) {
+      if (event.persisted) reconnect();
+    }
+
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
     return () => {
-      active = false;
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
     };
-  }, [apiBaseUrl, state]);
+  }, [apiBaseUrl, reconnect]);
 
-  async function refreshStats(wsId: string) {
+  const leasedWorkspaceId = state.kind === "ready" && state.workspace.expires_at ? state.workspace.id : null;
+  useEffect(() => {
+    if (!leasedWorkspaceId || !leaseIdRef.current) return;
+    const leaseId = leaseIdRef.current;
+    const workspaceId = leasedWorkspaceId;
+    const controller = new AbortController();
+    let inFlight = false;
+
+    async function heartbeat() {
+      if (inFlight || controller.signal.aborted) return;
+      inFlight = true;
+      try {
+        const renewed = await renewWorkspaceLease(apiBaseUrl, workspaceId, leaseId, "heartbeat", controller.signal);
+        if (controller.signal.aborted || leaseIdRef.current !== leaseId) return;
+        workspaceRef.current = renewed;
+        const storage = workspaceStorage(renewed);
+        const snapshot = readWorkspaceSnapshot(storage, workspaceId);
+        if (snapshot) writeWorkspaceSnapshot(storage, renewed, snapshot.data);
+      } catch (error) {
+        if (controller.signal.aborted || leaseIdRef.current !== leaseId) return;
+        if (error instanceof WorkspaceRequestError && error.status === 404) {
+          forgetCurrentWorkspace(workspaceId);
+          reconnect();
+        } else if (error instanceof WorkspaceRequestError && error.status === 409) {
+          connectionEpoch.current += 1;
+          const workspace = workspaceRef.current;
+          setConnectionError(true);
+          if (workspace) setState({ kind: "reconnecting", workspace });
+        } else if (workspaceRef.current && workspaceHasExpired(workspaceRef.current)) {
+          forgetCurrentWorkspace(workspaceId);
+          reconnect();
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible") void heartbeat();
+    }
+    const timer = window.setInterval(() => void heartbeat(), 30_000);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [apiBaseUrl, forgetCurrentWorkspace, leasedWorkspaceId, reconnect]);
+
+  const reconnectingWorkspace = state.kind === "reconnecting" ? state.workspace : null;
+  useEffect(() => {
+    if (!reconnectingWorkspace?.expires_at) return;
+    const deadline = Date.parse(reconnectingWorkspace.expires_at);
+    const timer = window.setTimeout(() => {
+      if (workspaceRef.current && workspaceHasExpired(workspaceRef.current)) {
+        forgetCurrentWorkspace(reconnectingWorkspace.id);
+        reconnect();
+      }
+    }, Math.max(deadline - Date.now(), 0));
+    return () => window.clearTimeout(timer);
+  }, [forgetCurrentWorkspace, reconnect, reconnectingWorkspace]);
+
+  async function mutate(
+    action: (
+      workspaceId: string,
+      publish: (next: WorkspaceData, cache?: boolean) => void,
+    ) => Promise<void>,
+  ) {
+    if (state.kind !== "ready" || mutationRef.current) return;
+    const workspace = state.workspace;
+    const epoch = connectionEpoch.current;
+    const publish = (next: WorkspaceData, cache = true) => {
+      const current = workspaceRef.current;
+      if (current?.id === workspace.id && connectionEpoch.current === epoch) {
+        applyData(current, next, cache);
+      }
+    };
+    mutationRef.current = true;
+    setIsMutating(true);
+    clearWorkspaceSnapshot(workspaceStorage(workspace), workspace.id);
     try {
-      const st = await getWorkspaceStats({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      });
-      setStats(st);
-      const comp = await getDocumentComparison({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      }).catch(() => null);
-      if (comp) setComparison(comp);
-    } catch {
-      // Non-critical
+      await action(workspace.id, publish);
+    } finally {
+      mutationRef.current = false;
+      setIsMutating(false);
     }
   }
 
-  async function refreshWorkspaceData(wsId: string) {
-    try {
-      const [docs, concs, rels, grph, st, comp] = await Promise.all([
-        listDocuments({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }),
-        listConcepts({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }),
-        listRelationships({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }),
-        getKnowledgeGraph({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }),
-        getWorkspaceStats({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }).catch(() => null),
-        getDocumentComparison({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId: wsId }).catch(() => null),
-      ]);
-      setDocuments(docs);
-      setConcepts(concs);
-      setRelationships(rels);
-      setGraph(grph);
-      if (st) setStats(st);
-      if (comp) setComparison(comp);
-    } catch {
-      // Non-critical
-    }
-  }
-
-  // Automatic full analysis pipeline
-  async function triggerAnalysis(wsId: string) {
+  async function runAnalysis(
+    workspaceId: string,
+    currentDocuments: WorkspaceData["documents"],
+    publish: (next: WorkspaceData, cache?: boolean) => void,
+  ) {
     setIsAnalyzing(true);
     setAnalysisError(null);
     try {
-      const result = await analyzeWorkspace({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-      });
-      setConcepts(result.concepts);
-      setRelationships(result.relationships);
-      setGraph(result.graph);
-      await refreshStats(wsId);
-    } catch {
+      const request = { apiBaseUrl, fetchImplementation: fetchFresh, workspaceId };
+      const result = await analyzeWorkspace(request);
+      const comparison = await getDocumentComparison(request).catch(() => null);
+      publish({ documents: currentDocuments, concepts: result.concepts, graph: result.graph, comparison });
+    } catch (error) {
+      if (error instanceof WorkspaceRequestError && error.status === 404) {
+        forgetCurrentWorkspace(workspaceId);
+        reconnect();
+        return;
+      }
       setAnalysisError("Automatic analysis failed. Try re-analyzing.");
+      // The document write can succeed even when re-analysis fails.
+      const fresh = await fetchWorkspaceData(apiBaseUrl, workspaceId).catch(() => null);
+      if (fresh) publish(fresh);
     } finally {
       setIsAnalyzing(false);
     }
   }
 
-  // Document upload
   async function handleFileUpload(file: File) {
-    if (state.kind !== "ready") return;
-    const wsId = state.workspace.id;
+    if (state.kind !== "ready" || mutationRef.current || !data) return;
+    const dot = file.name.lastIndexOf(".");
+    const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : "";
+    const maxBytes = 10 * 1024 * 1024;
+    const allowedExtensions = [".pdf", ".docx", ".txt", ".md", ".csv"];
 
-    // Strict Client-Side Pre-Flight Validation
-    const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB
-    const ALLOWED_EXTENSIONS = [".pdf", ".docx", ".txt", ".md", ".csv"];
-    const lastDot = file.name.lastIndexOf(".");
-    const ext = lastDot >= 0 ? file.name.slice(lastDot).toLowerCase() : "";
-
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
-      setUploadError(`Unsupported format '${ext || "unknown"}'. Allowed formats are PDF, DOCX, TXT, MD, and CSV.`);
+    if (!allowedExtensions.includes(ext) || file.size > maxBytes || data.documents.length >= 25) {
       if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    if (file.size > MAX_UPLOAD_BYTES) {
-      const mbSize = (file.size / (1024 * 1024)).toFixed(1);
-      setUploadError(`File is too large (${mbSize}MB). Maximum allowed document size is 10MB.`);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    if (documents && documents.length >= 25) {
-      setUploadError("Workspace document limit reached (maximum 25 documents). Please remove an existing document first.");
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    setIsUploading(true);
-    setUploadError(null);
-    try {
-      const doc = await uploadDocument({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        file,
-        workspaceId: wsId,
-      });
-      setDocuments((prev) => [doc, ...(prev ?? [])]);
-      setIsDocumentsOpen(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      await triggerAnalysis(wsId);
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Upload failed. Please ensure file is PDF, DOCX, TXT, MD, or CSV under 10MB.";
-      setUploadError(message);
-    } finally {
-      setIsUploading(false);
-    }
-  }
-
-  // Document delete
-  async function handleDeleteDocument(docId: string, event: React.MouseEvent) {
-    event.stopPropagation();
-    if (state.kind !== "ready" || deletingDocId) return;
-    const wsId = state.workspace.id;
-
-    setDeletingDocId(docId);
-    try {
-      await deleteDocument({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: wsId,
-        documentId: docId,
-      });
-      const remainingDocs = (documents ?? []).filter((d) => d.id !== docId);
-      setDocuments(remainingDocs);
-      if (remainingDocs.length === 0) {
-        setConcepts([]);
-        setRelationships([]);
-        setGraph({ nodes: [], edges: [] });
-        setComparison(null);
-        setActiveDocFilter(null);
+      if (!allowedExtensions.includes(ext)) {
+        setUploadError(`Unsupported format '${ext || "unknown"}'. Allowed formats are PDF, DOCX, TXT, MD, and CSV.`);
+      } else if (file.size > maxBytes) {
+        const mbSize = (file.size / (1024 * 1024)).toFixed(1);
+        setUploadError(`File is too large (${mbSize}MB). Maximum allowed document size is 10MB.`);
+      } else {
+        setUploadError("Workspace document limit reached (maximum 25 documents). Please remove an existing document first.");
       }
-      await triggerAnalysis(wsId);
-    } catch {
-      setUploadError("Could not delete document. Please try again.");
-    } finally {
-      setDeletingDocId(null);
+      return;
     }
+
+    await mutate(async (workspaceId, publish) => {
+      setIsUploading(true);
+      setUploadError(null);
+      try {
+        const doc = await uploadDocument({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), file, workspaceId });
+        const currentDocuments = [doc, ...data.documents];
+        publish({ ...data, documents: currentDocuments, comparison: null }, false);
+        setIsDocumentsOpen(false);
+        await runAnalysis(workspaceId, currentDocuments, publish);
+      } catch (error) {
+        setUploadError(error instanceof Error ? error.message : "Upload failed. Please try again.");
+      } finally {
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        setIsUploading(false);
+      }
+    });
   }
 
-  // Workspace deletion
+  async function handleDeleteDocument(documentId: string, event: React.MouseEvent) {
+    event.stopPropagation();
+    if (!data) return;
+    await mutate(async (workspaceId, publish) => {
+      setDeletingDocId(documentId);
+      setUploadError(null);
+      try {
+        await deleteDocument({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId, documentId });
+        const remaining = data.documents.filter((document) => document.id !== documentId);
+        setActiveDocFilter((filter) => typeof filter === "object" && filter?.id === documentId ? null : filter);
+        if (remaining.length === 0) {
+          setActiveDocFilter(null);
+          setAnalysisError(null);
+          publish({ documents: [], concepts: [], graph: { nodes: [], edges: [] }, comparison: null });
+          return;
+        }
+        publish({ ...data, documents: remaining, comparison: null }, false);
+        await runAnalysis(workspaceId, remaining, publish);
+      } catch {
+        setUploadError("Could not delete document. Please try again.");
+      } finally {
+        setDeletingDocId(null);
+      }
+    });
+  }
+
+  async function handleMergeConcepts(sourceConceptId: string, targetConceptId: string) {
+    await mutate(async (workspaceId, publish) => {
+      await mergeConcepts({
+        apiBaseUrl,
+        fetchImplementation: window.fetch.bind(window),
+        workspaceId,
+        sourceConceptId,
+        targetConceptId,
+      });
+      publish(await fetchWorkspaceData(apiBaseUrl, workspaceId));
+    });
+  }
+
   async function handleWorkspaceDeletion() {
-    if (state.kind !== "ready") return;
+    if (state.kind !== "ready" || mutationRef.current) return;
     if (!window.confirm("Delete this workspace, its documents, and its graph permanently?")) return;
 
-    setIsDeletingWorkspace(true);
-    try {
-      await deleteWorkspace({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId: state.workspace.id,
-      });
-      window.localStorage.removeItem("nodesh.workspace-id");
-      window.location.reload();
-    } catch {
-      setUploadError("Workspace deletion failed. Please try again.");
-      setIsDeletingWorkspace(false);
-    }
+    await mutate(async (workspaceId) => {
+      setIsDeletingWorkspace(true);
+      try {
+        await deleteWorkspace({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), workspaceId });
+        forgetCurrentWorkspace(workspaceId);
+        reconnect();
+      } catch (error) {
+        if (error instanceof WorkspaceRequestError && (error.status === 404 || error.status === 503)) {
+          forgetCurrentWorkspace(workspaceId);
+          if (error.status === 503) setUploadError("Workspace access ended. File cleanup will retry.");
+          reconnect();
+        } else {
+          setUploadError("Workspace deletion failed. Please try again.");
+        }
+      } finally {
+        setIsDeletingWorkspace(false);
+      }
+    });
   }
 
   if (state.kind === "loading") {
@@ -433,12 +492,14 @@ export function WorkspaceStatus() {
   if (state.kind === "error") {
     return (
       <div className="workspace-error-state">
-        <p className="status status-error">Workspace is unavailable. Please check your connection and refresh.</p>
+        <p className="status status-error">Workspace is unavailable. Check your connection and try again.</p>
+        <button className="btn-quiet-action" onClick={reconnect} type="button">Retry</button>
       </div>
     );
   }
 
   const ws = state.workspace;
+  const canEdit = state.kind === "ready" && !isMutating;
   const docCount = documents?.length ?? 0;
   const conceptCount = graph?.nodes.length ?? 0;
   const edgeCount = graph?.edges.length ?? 0;
@@ -448,6 +509,7 @@ export function WorkspaceStatus() {
       {/* Hidden Global File Input */}
       <input
         accept=".pdf,.docx,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv,application/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        disabled={!canEdit}
         id="document-upload"
         onChange={(e) => {
           const file = e.target.files?.[0];
@@ -525,7 +587,7 @@ export function WorkspaceStatus() {
           {/* Primary Action */}
           <button
             className="btn-primary-action"
-            disabled={isUploading}
+            disabled={!canEdit}
             onClick={() => fileInputRef.current?.click()}
             type="button"
           >
@@ -533,6 +595,13 @@ export function WorkspaceStatus() {
           </button>
         </div>
       </header>
+
+      {state.kind === "reconnecting" && (
+        <div className="workspace-connection-status" role="status">
+          <span>{connectionError ? "Workspace connection lost." : "Reconnecting…"}</span>
+          {connectionError && <button className="btn-quiet-action" onClick={reconnect} type="button">Retry</button>}
+        </div>
+      )}
 
       {!isDocumentsOpen && (uploadError || analysisError) && (
         <p className="mobile-workspace-error" role="alert">{uploadError || analysisError}</p>
@@ -648,7 +717,7 @@ export function WorkspaceStatus() {
                       <button
                         aria-label={`Delete ${doc.original_filename}`}
                         className="btn-doc-delete"
-                        disabled={deletingDocId === doc.id}
+                        disabled={!canEdit}
                         onClick={(e) => handleDeleteDocument(doc.id, e)}
                         title="Delete document"
                         type="button"
@@ -714,15 +783,17 @@ export function WorkspaceStatus() {
             {analysisError && <p className="nav-error-banner">{analysisError}</p>}
             <button
               className="btn-quiet-action"
-              disabled={documents === null || documents.length === 0 || isAnalyzing}
-              onClick={() => triggerAnalysis(ws.id)}
+              disabled={!canEdit || !documents?.length}
+              onClick={() => {
+                if (documents) void mutate((id, publish) => runAnalysis(id, documents, publish));
+              }}
               type="button"
             >
               {isAnalyzing ? "Re-analyzing…" : "Re-analyze workspace"}
             </button>
             <button
               className="btn-quiet-danger"
-              disabled={isDeletingWorkspace}
+              disabled={!canEdit}
               onClick={handleWorkspaceDeletion}
               type="button"
             >
@@ -740,17 +811,15 @@ export function WorkspaceStatus() {
           ) : (
             <KnowledgeGraphView
               activeDocumentFilter={activeDocFilter}
-              apiBaseUrl={apiBaseUrl}
+              apiBaseUrl={state.kind === "ready" ? apiBaseUrl : undefined}
               concepts={concepts ?? []}
               graph={graph}
               isToolbarOpen={isToolbarOpen}
               layoutMode={layoutMode}
-              onClearConnection={() => setSelectedConnectionId(null)}
               onClearDocumentFilter={() => setActiveDocFilter(null)}
               onLayoutModeChange={(m) => setLayoutMode(m)}
               onToggleToolbar={() => setIsToolbarOpen((prev) => !prev)}
-              onWorkspaceRefresh={() => refreshWorkspaceData(ws.id)}
-              selectedConnectionId={selectedConnectionId}
+              onMergeConcepts={canEdit ? handleMergeConcepts : undefined}
               workspaceId={ws.id}
             />
           )}

@@ -1,9 +1,12 @@
 """Workspace domain service."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import logging
+from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from nodesh_api.models.concept import Concept
@@ -11,35 +14,123 @@ from nodesh_api.models.document import Document
 from nodesh_api.models.relationship import ConceptRelationship
 from nodesh_api.models.workspace import Workspace
 from nodesh_api.schemas.workspace import WorkspaceStats
+from nodesh_api.storage import delete_workspace_storage
+
+logger = logging.getLogger(__name__)
+SESSION_LEASE = timedelta(minutes=30)
+CLOSE_GRACE = timedelta(minutes=2)
 
 
 def create_workspace(session: Session) -> Workspace:
-    workspace = Workspace()
+    workspace = Workspace(expires_at=datetime.now(timezone.utc) + SESSION_LEASE)
     session.add(workspace)
     session.commit()
     session.refresh(workspace)
     return workspace
 
 
-def resume_workspace(session: Session, workspace_id: UUID) -> Workspace | None:
-    workspace = session.get(Workspace, workspace_id)
-    if workspace is None:
-        return None
+def workspace_is_active(now: datetime):
+    return or_(Workspace.expires_at.is_(None), Workspace.expires_at > now)
 
-    workspace.last_active_at = datetime.now(timezone.utc)
+
+def get_active_workspace(session: Session, workspace_id: UUID) -> Workspace | None:
+    return session.scalar(
+        select(Workspace).where(
+            Workspace.id == workspace_id, workspace_is_active(datetime.now(timezone.utc))
+        )
+    )
+
+
+def lock_active_workspace(session: Session, workspace_id: UUID) -> bool:
+    """Serialize workspace writes and cleanup until the caller commits."""
+    now = datetime.now(timezone.utc)
+    result = session.execute(
+        update(Workspace)
+        .where(Workspace.id == workspace_id, workspace_is_active(now))
+        .values(last_active_at=now)
+    )
+    return result.rowcount == 1
+
+
+def renew_workspace_lease(
+    session: Session, workspace_id: UUID, lease_id: UUID, *, resume: bool
+) -> Workspace | None:
+    now = datetime.now(timezone.utc)
+    eligible = [
+        Workspace.id == workspace_id,
+        Workspace.expires_at > now,
+    ]
+    if not resume:
+        eligible.append(Workspace.lease_id == lease_id)
+    result = session.execute(
+        update(Workspace)
+        .where(*eligible)
+        .values(lease_id=lease_id, expires_at=now + SESSION_LEASE, last_active_at=now)
+    )
+    if result.rowcount != 1:
+        return None
+    workspace = session.get(Workspace, workspace_id)
     session.commit()
-    session.refresh(workspace)
     return workspace
 
 
-def delete_workspace(session: Session, workspace_id: UUID) -> bool:
-    """Permanently remove one anonymous workspace and its database records."""
-    workspace = session.get(Workspace, workspace_id)
-    if workspace is None:
-        return False
-    session.delete(workspace)
+def release_workspace_lease(session: Session, workspace_id: UUID, lease_id: UUID) -> None:
+    now = datetime.now(timezone.utc)
+    deadline = now + CLOSE_GRACE
+    session.execute(
+        update(Workspace)
+        .where(
+            Workspace.id == workspace_id,
+            Workspace.lease_id == lease_id,
+            Workspace.expires_at > now,
+        )
+        .values(
+            expires_at=case((Workspace.expires_at > deadline, deadline), else_=Workspace.expires_at),
+            lease_id=None,
+        )
+    )
     session.commit()
-    return True
+
+
+def mark_workspace_for_deletion(session: Session, workspace_id: UUID) -> bool:
+    result = session.execute(
+        update(Workspace)
+        .where(Workspace.id == workspace_id)
+        .values(expires_at=datetime.now(timezone.utc), lease_id=None)
+    )
+    session.commit()
+    return result.rowcount == 1
+
+
+def purge_expired_workspace(
+    session: Session, workspace_id: UUID, uploads_directory: Path
+) -> bool:
+    """Keep the expired database row available for retry if file removal fails."""
+    try:
+        result = session.execute(
+            delete(Workspace).where(
+                Workspace.id == workspace_id, Workspace.expires_at <= datetime.now(timezone.utc)
+            )
+        )
+        if result.rowcount == 1:
+            delete_workspace_storage(uploads_directory, workspace_id)
+        session.commit()
+    except (OSError, ValueError, SQLAlchemyError):
+        session.rollback()
+        raise
+    return result.rowcount == 1
+
+
+def purge_expired_workspaces(session: Session, uploads_directory: Path) -> None:
+    expired_ids = list(
+        session.scalars(select(Workspace.id).where(Workspace.expires_at <= datetime.now(timezone.utc)))
+    )
+    session.rollback()
+    for workspace_id in expired_ids:
+        try:
+            purge_expired_workspace(session, workspace_id, uploads_directory)
+        except (OSError, ValueError, SQLAlchemyError):
+            logger.exception("Could not clean up expired workspace %s", workspace_id)
 
 
 def get_workspace_stats(session: Session, workspace_id: UUID) -> WorkspaceStats:

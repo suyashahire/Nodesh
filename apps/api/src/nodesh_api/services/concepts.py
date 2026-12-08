@@ -59,7 +59,6 @@ def analyze_workspace(
             )
         )
         session.execute(delete(Concept).where(Concept.workspace_id == workspace_id))
-        session.commit()
         return 0, []
 
     corpus_texts = [
@@ -69,7 +68,7 @@ def analyze_workspace(
         _replace_document_concepts(session, document, corpus_texts=corpus_texts, limit=limit)
 
     _refresh_workspace_aggregates(session, workspace_id)
-    session.commit()
+    session.flush()
     return len(documents), list_workspace_concepts(session, workspace_id)
 
 

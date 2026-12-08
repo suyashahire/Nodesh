@@ -25,8 +25,7 @@ def create_document(
         extracted_text=extracted_text,
     )
     session.add(document)
-    session.commit()
-    session.refresh(document)
+    session.flush()
     return document
 
 

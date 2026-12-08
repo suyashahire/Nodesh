@@ -1,20 +1,57 @@
+import asyncio
 from collections import defaultdict
+from contextlib import asynccontextmanager
+import logging
 import time
 
 from fastapi import FastAPI, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from nodesh_api.config import get_settings
+from nodesh_api.database import SessionLocal
 from nodesh_api.routers.analyze import router as analyze_router
 from nodesh_api.routers.concepts import router as concepts_router
 from nodesh_api.routers.documents import router as documents_router
 from nodesh_api.routers.graph import router as graph_router
 from nodesh_api.routers.relationships import router as relationships_router
 from nodesh_api.routers.workspaces import router as workspaces_router
+from nodesh_api.services.workspaces import purge_expired_workspaces
+from nodesh_api.storage import get_uploads_directory
 
 
-app = FastAPI(title="Nodesh API", version="0.1.0")
+logger = logging.getLogger(__name__)
+
+
+def sweep_expired_workspaces() -> None:
+    with SessionLocal() as session:
+        purge_expired_workspaces(session, get_uploads_directory())
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop = asyncio.Event()
+
+    async def sweep_periodically() -> None:
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=60)
+            except TimeoutError:
+                try:
+                    await run_in_threadpool(sweep_expired_workspaces)
+                except Exception:
+                    logger.exception("Could not scan for expired workspaces")
+
+    task = asyncio.create_task(sweep_periodically())
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
+
+
+app = FastAPI(title="Nodesh API", version="0.1.0", lifespan=lifespan)
 
 settings = get_settings()
 allowed_origins = [o.strip() for o in settings.web_origin.split(",") if o.strip()]

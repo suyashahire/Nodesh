@@ -137,12 +137,51 @@ def test_pmi_and_npmi_recorded_on_relationships(client: TestClient) -> None:
     assert response.status_code == 200
     relationships = response.json()["relationships"]
     assert relationships
-    for rel in relationships:
-        assert "pmi" in rel
-        assert "npmi" in rel
-        assert isinstance(rel["pmi"], float)
-        assert isinstance(rel["npmi"], float)
-        assert -1.0 <= rel["npmi"] <= 1.0
+    base = f"/api/v1/workspaces/{workspace_id}"
+    analyzed = client.post(f"{base}/analyze").json()
+    graph = {edge["id"]: (edge["pmi"], edge["npmi"]) for edge in analyzed["graph"]["edges"]}
+    assert any(pmi > 0 and npmi > 0 for pmi, npmi in graph.values())
+    for results in (
+        relationships,
+        analyzed["relationships"],
+        client.get(f"{base}/relationships").json(),
+        client.get(f"{base}/graph").json()["edges"],
+    ):
+        assert {edge["id"]: (edge["pmi"], edge["npmi"]) for edge in results} == graph
+
+
+def test_analysis_preserves_reciprocal_edges_and_their_evidence(client: TestClient) -> None:
+    workspace_id = create_workspace(client)
+    base = f"/api/v1/workspaces/{workspace_id}"
+    upload_and_extract_concepts(client, workspace_id, "forward.txt", "Falcon uses Harbor.")
+    upload_and_extract_concepts(client, workspace_id, "reverse.txt", "Harbor uses Falcon.")
+    upload_and_extract_concepts(client, workspace_id, "both.txt", "Falcon uses Harbor. Harbor uses Falcon.")
+    single_sentence = "Falcon uses Harbor and Harbor uses Falcon."
+    upload_and_extract_concepts(client, workspace_id, "single-sentence.txt", single_sentence)
+    expected = {
+        ("falcon", "harbor"): {
+            "both.txt": "Falcon uses Harbor.",
+            "forward.txt": "Falcon uses Harbor.",
+            "single-sentence.txt": single_sentence,
+        },
+        ("harbor", "falcon"): {
+            "both.txt": "Harbor uses Falcon.",
+            "reverse.txt": "Harbor uses Falcon.",
+            "single-sentence.txt": single_sentence,
+        },
+    }
+    edge_ids = {}
+    for _ in range(3):
+        response = client.post(f"{base}/analyze")
+        assert response.status_code == 200
+        assert len(response.json()["relationships"]) == 2
+        for edge in response.json()["relationships"]:
+            direction = (edge["source_name"], edge["target_name"])
+            assert edge["relationship_type"] == "uses"
+            assert edge["document_count"] == 3
+            assert edge_ids.setdefault(direction, edge["id"]) == edge["id"]
+            evidence = client.get(f"{base}/relationships/{edge['id']}/evidence").json()
+            assert {doc["original_filename"]: doc["snippet"] for doc in evidence} == expected[direction]
 
 
 def test_relationship_predicates_are_typed(client: TestClient) -> None:

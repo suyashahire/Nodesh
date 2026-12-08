@@ -4,7 +4,8 @@
 
 The free Render service uses temporary SQLite and uploads. Data is lost when the
 service restarts, redeploys, or spins down after inactivity. Cold starts can take
-about a minute. Closing a browser tab does not delete server data.
+about a minute. New workspaces use the session leases described in the
+[privacy notes](PRIVACY.md). Physical cleanup runs while the API is running.
 
 ### 1. Push the repository
 
@@ -55,7 +56,8 @@ If the API URL changes, update the Vercel variable and rebuild the frontend.
 
 Open the frontend, upload two small documents, and confirm automatic graph
 analysis, concept summaries, relationship evidence, document comparison, refresh
-and resume, and JSON/PNG exports.
+and resume, and JSON/PNG exports. Verify that a refreshed tab displays its cached
+graph while reconnecting and that a closed tab's workspace expires.
 
 Workspace IDs grant access to their data. Do not share them or upload confidential
 files to the public demo. Use the workspace deletion control when finished.
@@ -65,6 +67,11 @@ files to the public demo. Use the workspace deletion control when finished.
 The existing production Compose configuration uses PostgreSQL and an uploads volume.
 Configure `.env` from `.env.example`, set strong database credentials and actual
 origins, and terminate HTTPS with a reverse proxy.
+
+Apply Alembic migrations before starting the API. The API checks for expired
+workspaces once a minute and retries file removal after failures. Keep an API
+process running where it can reach the database and the uploads volume for
+timely cleanup.
 
 ```sh
 docker compose -f compose.yaml -f compose.production.yaml up --build -d

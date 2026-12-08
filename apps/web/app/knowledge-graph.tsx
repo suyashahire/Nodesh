@@ -20,7 +20,6 @@ import {
   ConceptMergeSuggestion,
   getConceptDossier,
   getMergeSuggestions,
-  mergeConcepts,
   type WorkspaceConcept,
 } from "../lib/concepts";
 import {
@@ -227,7 +226,7 @@ export function KnowledgeGraphView({
   workspaceId,
   selectedConnectionId,
   onClearConnection,
-  onWorkspaceRefresh,
+  onMergeConcepts,
   activeDocumentFilter,
   onClearDocumentFilter,
   concepts,
@@ -241,7 +240,7 @@ export function KnowledgeGraphView({
   workspaceId?: string;
   selectedConnectionId?: string | null;
   onClearConnection?: () => void;
-  onWorkspaceRefresh?: () => void;
+  onMergeConcepts?: (sourceId: string, targetId: string) => Promise<void>;
   activeDocumentFilter?: { id: string; name: string } | "shared" | null;
   onClearDocumentFilter?: () => void;
   concepts?: WorkspaceConcept[];
@@ -348,6 +347,7 @@ export function KnowledgeGraphView({
   useEffect(() => {
     if (!selectedEdgeId || !apiBaseUrl || !workspaceId) {
       setEvidence(null);
+      setIsLoadingEvidence(false);
       return;
     }
     let isCurrent = true;
@@ -377,6 +377,7 @@ export function KnowledgeGraphView({
   useEffect(() => {
     if (!selectedNodeId || !apiBaseUrl || !workspaceId) {
       setDossier(null);
+      setIsLoadingDossier(false);
       return;
     }
     let isCurrent = true;
@@ -404,7 +405,10 @@ export function KnowledgeGraphView({
 
   // Fetch merge suggestions for the workspace
   useEffect(() => {
-    if (!apiBaseUrl || !workspaceId) return;
+    if (!apiBaseUrl || !workspaceId) {
+      setMergeSuggestions([]);
+      return;
+    }
     let isCurrent = true;
     getMergeSuggestions({
       apiBaseUrl,
@@ -429,7 +433,7 @@ export function KnowledgeGraphView({
     sourceName: string,
     targetName: string,
   ) {
-    if (!apiBaseUrl || !workspaceId || isMerging) return;
+    if (!onMergeConcepts || isMerging) return;
     const confirmed = window.confirm(
       `Merge "${sourceName}" into "${targetName}"?\n\nThis will combine mentions, update relationships, and remove the alias permanently.`,
     );
@@ -437,15 +441,8 @@ export function KnowledgeGraphView({
 
     setIsMerging(true);
     try {
-      await mergeConcepts({
-        apiBaseUrl,
-        fetchImplementation: window.fetch.bind(window),
-        workspaceId,
-        sourceConceptId: sourceId,
-        targetConceptId: targetId,
-      });
+      await onMergeConcepts(sourceId, targetId);
       setSelectedNodeId(null);
-      if (onWorkspaceRefresh) onWorkspaceRefresh();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : "Failed to merge concepts.");
     } finally {
@@ -461,6 +458,26 @@ export function KnowledgeGraphView({
     () => graph.edges.filter((edge) => edge.strength >= effectiveMinimumStrength),
     [graph.edges, effectiveMinimumStrength],
   );
+
+  const edgeOffsets = useMemo(() => {
+    const groups = new Map<string, GraphEdge[]>();
+    for (const edge of visibleEdges) {
+      const key = [edge.source, edge.target].sort().join("/");
+      const group = groups.get(key) ?? [];
+      group.push(edge);
+      groups.set(key, group);
+    }
+    const offsets = new Map<string, number>();
+    for (const group of groups.values()) {
+      const middle = (group.length - 1) / 2;
+      const spacing = group.length > 2 ? 24 / (group.length - 1) : 20;
+      group.forEach((edge, index) => {
+        const direction = edge.source < edge.target ? 1 : -1;
+        offsets.set(edge.id, (index - middle) * spacing * direction);
+      });
+    }
+    return offsets;
+  }, [visibleEdges]);
 
   const nodeDegrees = useMemo(() => {
     const deg = new Map<string, number>();
@@ -1279,10 +1296,13 @@ export function KnowledgeGraphView({
                 const endOffset = isDirected ? targetRadius + 6 : targetRadius;
                 const startOffset = sourceRadius;
 
-                const x1 = source.x + ux * startOffset;
-                const y1 = source.y + uy * startOffset;
-                const x2 = dist > endOffset + startOffset ? target.x - ux * endOffset : target.x;
-                const y2 = dist > endOffset + startOffset ? target.y - uy * endOffset : target.y;
+                const offset = edgeOffsets.get(edge.id) ?? 0;
+                const shiftX = -uy * offset;
+                const shiftY = ux * offset;
+                const x1 = source.x + ux * startOffset + shiftX;
+                const y1 = source.y + uy * startOffset + shiftY;
+                const x2 = target.x - (dist > endOffset + startOffset ? ux * endOffset : 0) + shiftX;
+                const y2 = target.y - (dist > endOffset + startOffset ? uy * endOffset : 0) + shiftY;
 
                 const markerUrl = !isDirected
                   ? undefined
@@ -1295,8 +1315,8 @@ export function KnowledgeGraphView({
                   : "url(#graph-arrow)";
 
                 const showBadge = (isSelectedEdge || (isHighlighted && isDirected)) && dist > 70;
-                const midX = (source.x + target.x) / 2;
-                const midY = (source.y + target.y) / 2;
+                const midX = (source.x + target.x) / 2 + shiftX;
+                const midY = (source.y + target.y) / 2 + shiftY;
                 const badgeText = formatPredicate(edge.relationship_type);
                 const badgeWidth = Math.max(48, badgeText.length * 6.5 + 16);
 
@@ -1803,7 +1823,7 @@ export function KnowledgeGraphView({
                     {neighborInfo.neighbors.map((neighbor) => (
                       <button
                         className="neighbor-action-chip"
-                        key={neighbor.id}
+                        key={neighbor.edgeId}
                         onClick={() => {
                           setSelectedEdgeId(neighbor.edgeId);
                           setSelectedNodeId(null);
@@ -1882,7 +1902,7 @@ export function KnowledgeGraphView({
                           );
                           if (!path) {
                             setPathError(
-                              `No connection path found. Try lowering Min Strength to reveal weaker links.`,
+                              "No path found in that direction. Try lowering Min Strength to reveal more links.",
                             );
                             setActivePath(null);
                           } else {
@@ -1930,7 +1950,7 @@ export function KnowledgeGraphView({
                       </p>
                       <button
                         className="btn-merge-action"
-                        disabled={isMerging}
+                        disabled={isMerging || !onMergeConcepts}
                         onClick={() => handleMerge(sourceId, targetId, sourceName, targetName)}
                         type="button"
                       >
@@ -1972,7 +1992,7 @@ export function KnowledgeGraphView({
                       </select>
                       <button
                         className="btn-find-path"
-                        disabled={!manualTargetId || isMerging}
+                        disabled={!manualTargetId || isMerging || !onMergeConcepts}
                         onClick={() => {
                           const targetNode = nodeById.get(manualTargetId);
                           if (targetNode) {

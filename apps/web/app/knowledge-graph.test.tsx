@@ -150,6 +150,23 @@ describe("KnowledgeGraphView Editorial Workspace", () => {
     expect(inspector?.textContent).toContain("Document Evidence");
   });
 
+  it("renders reciprocal edges on separate lines so each can be selected", async () => {
+    const forward = mockGraph.edges[0];
+    const reverse = { ...forward, id: "reverse", source: forward.target, target: forward.source };
+    const root = createRoot(container);
+    await act(async () => root.render(
+      <KnowledgeGraphView graph={{ nodes: mockGraph.nodes.slice(0, 2), edges: [forward, reverse] }}
+        layoutMode="concentric" />,
+    ));
+    const [first, second] = container.querySelectorAll(".graph-edge");
+    expect(first.getAttribute("x1")).not.toBe(second.getAttribute("x2"));
+    await act(async () => first.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(container.querySelector(".spo-subject")?.textContent).toContain("Neural Networks");
+    await act(async () => second.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(container.querySelector(".spo-subject")?.textContent).toContain("Gradient Descent");
+    await act(async () => root.unmount());
+  });
+
   it("toggles the radar minimap visibility", async () => {
     const root = createRoot(container);
     await act(async () => {

@@ -10,31 +10,26 @@ from sqlalchemy.orm import Session
 from nodesh_api.config import get_settings
 from nodesh_api.database import get_session
 from nodesh_api.models.document import Document
+from nodesh_api.routers.workspaces import require_workspace, require_workspace_write
 from nodesh_api.schemas.comparison import WorkspaceDocumentComparison
 from nodesh_api.schemas.document import DocumentDetail, DocumentRead
 from nodesh_api.services.document_comparison import compare_workspace_documents
 from nodesh_api.services.documents import create_document, delete_document, get_document, list_documents
 from nodesh_api.services.extraction import TextExtractionError, extract_text
-from nodesh_api.services.workspaces import resume_workspace
 from nodesh_api.storage import DocumentUploadError, get_uploads_directory, store_upload
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}/documents", tags=["documents"])
 
 
-def require_workspace(session: Session, workspace_id: UUID) -> None:
-    if resume_workspace(session, workspace_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
-
-
 @router.post("", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
-async def upload_document(
+def upload_document(
     workspace_id: UUID,
     file: UploadFile = File(...),
     session: Session = Depends(get_session),
     uploads_directory: Path = Depends(get_uploads_directory),
 ) -> DocumentRead:
     """Store and extract one document in an existing anonymous workspace with strict quota controls."""
-    require_workspace(session, workspace_id)
+    require_workspace_write(session, workspace_id)
     settings = get_settings()
 
     # Enforce workspace document count quota
@@ -67,7 +62,7 @@ async def upload_document(
         )
 
     try:
-        upload = await store_upload(
+        upload = store_upload(
             file=file,
             workspace_id=workspace_id,
             uploads_directory=uploads_directory,
@@ -97,12 +92,18 @@ async def upload_document(
         upload.path.unlink(missing_ok=True)
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
 
-    return create_document(
-        session,
-        workspace_id=workspace_id,
-        upload=upload,
-        extracted_text=extracted_text,
-    )
+    try:
+        document = create_document(
+            session,
+            workspace_id=workspace_id,
+            upload=upload,
+            extracted_text=extracted_text,
+        )
+        session.commit()
+    except Exception:
+        upload.path.unlink(missing_ok=True)
+        raise
+    return document
 
 
 @router.get("", response_model=list[DocumentRead])
@@ -141,7 +142,7 @@ def remove_document(
     uploads_directory: Path = Depends(get_uploads_directory),
 ) -> Response:
     """Delete a document, its physical file, and its concept links."""
-    require_workspace(session, workspace_id)
+    require_workspace_write(session, workspace_id)
     if not delete_document(session, workspace_id, document_id, uploads_directory):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

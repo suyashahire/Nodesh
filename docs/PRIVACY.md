@@ -5,12 +5,17 @@ Nodesh currently uses anonymous, browser-held workspace IDs. It does not impleme
 ## What is stored
 
 - Source documents are stored in the configured `UPLOADS_DIR` under a server-generated workspace directory.
-- PostgreSQL stores workspace metadata, extracted text, concepts, relationships, and relationship evidence.
-- The browser stores only the anonymous workspace UUID in local storage.
+- SQLite or PostgreSQL stores workspace metadata, extracted text, concepts, relationships, and relationship evidence.
+- The browser stores the anonymous workspace ID and a graph snapshot containing document metadata, concept labels and scores, graph edges, and available comparison results. The cache excludes original files, full extracted text, and evidence snippets.
+- New workspaces use tab session storage. Workspaces created before automatic expiry keep their local storage cache and manual deletion behavior.
 
 ## Deletion
 
-The **Delete workspace and data** control permanently removes the workspace database records and its uploaded files. Clearing browser site data alone only removes the local reference; it does not delete server-side data.
+With a new workspace, refreshing the page can resume the same session. The page renews the workspace lease while it is running. A delivered tab-close signal shortens the lease to at most two minutes. The lease expires 30 minutes after the last successful renewal if the signal is lost. Clearing browser storage removes local references and the snapshot. Server-side expiry follows the lease.
+
+The API blocks access after expiry. While the API runs, it checks for expired workspaces once a minute and removes their database records and uploaded files. Failed file removal is retried on a later pass.
+
+**Delete workspace** ends access immediately and attempts to delete the records and files during the request. The browser clears its cached workspace data.
 
 ## Current limitations
 

@@ -1,3 +1,5 @@
+import { WorkspaceRequestError } from "./workspace";
+
 export type StoredDocument = {
   id: string;
   workspace_id: string;
@@ -17,7 +19,7 @@ function documentsUrl(apiBaseUrl: string, workspaceId: string): string {
 
 async function readDocuments(response: Response): Promise<StoredDocument[]> {
   if (!response.ok) {
-    throw new Error(`Document request failed with status ${response.status}`);
+    throw new WorkspaceRequestError("Document request failed", response.status);
   }
   return response.json() as Promise<StoredDocument[]>;
 }

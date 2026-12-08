@@ -12,6 +12,7 @@ from nodesh_api.models.relationship import ConceptRelationship, RelationshipEvid
 from nodesh_api.schemas.concept import ConceptMergeResult, ConceptMergeSuggestion
 from nodesh_api.services.concepts import _refresh_workspace_aggregates
 from nodesh_api.services.graph import build_workspace_graph
+from nodesh_api.services.relationships import refresh_relationship_aggregates
 
 
 def find_merge_suggestions(
@@ -179,6 +180,10 @@ def merge_concepts(
             new_src = rel.source_concept_id
             new_tgt = target_concept_id
 
+        reverse_counts = rel.relationship_type == "co_occurs_with" and new_src > new_tgt
+        if reverse_counts:
+            new_src, new_tgt = new_tgt, new_src
+
         existing_rel = session.scalar(
             select(ConceptRelationship).where(
                 ConceptRelationship.workspace_id == workspace_id,
@@ -198,39 +203,35 @@ def merge_concepts(
 
         if existing_rel is not None:
             for ev in evidence_items:
+                directions = (ev.source_occurrences, ev.target_occurrences)
+                source_count, target_count = directions[::-1] if reverse_counts else directions
                 ex_ev = session.get(RelationshipEvidence, (existing_rel.id, ev.document_id))
                 if ex_ev is not None:
-                    ex_ev.source_occurrences += ev.source_occurrences
-                    ex_ev.target_occurrences += ev.target_occurrences
+                    ex_ev.source_occurrences += source_count
+                    ex_ev.target_occurrences += target_count
+                    ex_ev.snippet = ex_ev.snippet or ev.snippet
                     session.delete(ev)
                 else:
                     new_ev = RelationshipEvidence(
                         relationship_id=existing_rel.id,
                         document_id=ev.document_id,
-                        source_occurrences=ev.source_occurrences,
-                        target_occurrences=ev.target_occurrences,
+                        source_occurrences=source_count,
+                        target_occurrences=target_count,
+                        snippet=ev.snippet,
                     )
                     session.delete(ev)
                     session.flush()
                     session.add(new_ev)
 
-            existing_rel.strength += rel.strength
-            distinct_docs = len(
-                list(
-                    session.scalars(
-                        select(RelationshipEvidence.document_id)
-                        .where(RelationshipEvidence.relationship_id == existing_rel.id)
-                        .distinct()
-                    )
-                )
-            )
-            existing_rel.document_count = distinct_docs
             session.delete(rel)
         else:
             rel.source_concept_id = new_src
             rel.target_concept_id = new_tgt
+            if reverse_counts:
+                for ev in evidence_items:
+                    ev.source_occurrences, ev.target_occurrences = ev.target_occurrences, ev.source_occurrences
 
-    session.flush()
+        session.flush()
 
     # 3. Delete source concept
     session.delete(source_concept)
@@ -238,6 +239,8 @@ def merge_concepts(
 
     # 4. Refresh workspace aggregates
     _refresh_workspace_aggregates(session, workspace_id)
+    refresh_relationship_aggregates(session, workspace_id)
+    session.flush()
 
     # 5. Build updated graph & commit
     graph = build_workspace_graph(session, workspace_id)

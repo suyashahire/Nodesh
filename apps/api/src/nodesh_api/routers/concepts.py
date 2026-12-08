@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from nodesh_api.database import get_session
+from nodesh_api.routers.workspaces import require_workspace, require_workspace_write
 from nodesh_api.schemas.concept import (
     ConceptDossier,
     ConceptExtractionResult,
@@ -17,14 +18,8 @@ from nodesh_api.schemas.concept import (
 from nodesh_api.services.concept_merge import find_merge_suggestions, merge_concepts
 from nodesh_api.services.concepts import analyze_workspace, list_workspace_concepts
 from nodesh_api.services.textrank import build_concept_dossier
-from nodesh_api.services.workspaces import resume_workspace
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}/concepts", tags=["concepts"])
-
-
-def require_workspace(session: Session, workspace_id: UUID) -> None:
-    if resume_workspace(session, workspace_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
 
 
 @router.post("/extract", response_model=ConceptExtractionResult)
@@ -34,8 +29,9 @@ def extract_workspace_concepts(
     session: Session = Depends(get_session),
 ) -> ConceptExtractionResult:
     """Rebuild deterministic concept links and workspace topics from documents."""
-    require_workspace(session, workspace_id)
+    require_workspace_write(session, workspace_id)
     documents_analyzed, concepts = analyze_workspace(session, workspace_id, limit=limit)
+    session.commit()
     return ConceptExtractionResult(documents_analyzed=documents_analyzed, concepts=concepts)
 
 
@@ -64,7 +60,7 @@ def merge_workspace_concepts(
     session: Session = Depends(get_session),
 ) -> ConceptMergeResult:
     """Manually merge source concept into target concept with user confirmation."""
-    require_workspace(session, workspace_id)
+    require_workspace_write(session, workspace_id)
     try:
         return merge_concepts(
             session,

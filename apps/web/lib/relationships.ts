@@ -7,6 +7,8 @@ export type ConceptRelationship = {
   relationship_type: string;
   document_count: number;
   strength: number;
+  pmi?: number;
+  npmi?: number;
   created_at: string;
   updated_at: string;
 };

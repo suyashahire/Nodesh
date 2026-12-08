@@ -15,7 +15,7 @@ def utc_now() -> datetime:
 
 
 class ConceptRelationship(Base):
-    """A canonical, undirected relationship between two workspace concepts."""
+    """A typed relationship between two workspace concepts."""
 
     __tablename__ = "concept_relationships"
     __table_args__ = (
@@ -65,3 +65,4 @@ class RelationshipEvidence(Base):
     )
     source_occurrences: Mapped[int] = mapped_column(Integer)
     target_occurrences: Mapped[int] = mapped_column(Integer)
+    snippet: Mapped[str | None] = mapped_column(String(260))

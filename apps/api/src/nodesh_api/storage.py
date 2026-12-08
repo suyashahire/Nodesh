@@ -120,7 +120,7 @@ def _sanitize_filename(name: str, fallback_suffix: str) -> str:
     return cleaned
 
 
-async def store_upload(
+def store_upload(
     *,
     file: UploadFile,
     workspace_id: UUID,
@@ -138,7 +138,7 @@ async def store_upload(
 
     try:
         with destination.open("wb") as output:
-            while chunk := await file.read(1024 * 1024):
+            while chunk := file.file.read(1024 * 1024):
                 if not header_verified:
                     _validate_file_signature(suffix, chunk)
                     header_verified = True
@@ -154,7 +154,7 @@ async def store_upload(
         destination.unlink(missing_ok=True)
         raise
     finally:
-        await file.close()
+        file.file.close()
 
     safe_filename = _sanitize_filename(file.filename or f"document{suffix}", suffix)
 
