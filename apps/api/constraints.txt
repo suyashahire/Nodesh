@@ -16,7 +16,7 @@ psycopg==3.3.9
 psycopg-binary==3.3.9
 pydantic==2.14.3
 pydantic-core==2.50.4
-pypdf==5.9.0
+pypdf==7.3.1
 python-docx==1.2.0
 python-dotenv==1.2.4
 python-multipart==0.0.33
