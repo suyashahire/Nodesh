@@ -15,7 +15,7 @@ class Base(DeclarativeBase):
 
 db_url = get_settings().database_url
 connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
-engine = create_engine(db_url, pool_pre_ping=True, connect_args=connect_args)
+engine = create_engine(db_url, pool_pre_ping=True, connect_args=connect_args, hide_parameters=True)
 
 
 @event.listens_for(Engine, "connect")

@@ -28,6 +28,10 @@ async function readWorkspace(response: Response): Promise<Workspace> {
   return response.json() as Promise<Workspace>;
 }
 
+export async function openSampleWorkspace(apiBaseUrl: string, signal: AbortSignal): Promise<Workspace> {
+  return readWorkspace(await window.fetch(`${workspaceUrl(apiBaseUrl)}/sample`, { method: "POST", signal }));
+}
+
 export async function resumeOrCreateWorkspace({
   apiBaseUrl,
   fetchImplementation,

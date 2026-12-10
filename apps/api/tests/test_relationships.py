@@ -1,4 +1,20 @@
+from uuid import uuid4
+
 from fastapi.testclient import TestClient
+
+from nodesh_api.services.relationships import find_cooccurring_pairs
+
+
+def test_proximity_in_a_compound_sentence_does_not_imply_a_typed_relationship() -> None:
+    crew, rainwater, moisture = uuid4(), uuid4(), uuid4()
+    matches, *_ = find_cooccurring_pairs(
+        "The crew used rainwater on Friday and measured soil moisture before opening the valve.",
+        {crew: "crew", rainwater: "rainwater", moisture: "soil moisture"},
+    )
+    assert (crew, rainwater, "uses") in matches
+    assert (rainwater, moisture, "analyzes") not in matches
+    left, right = sorted((rainwater, moisture))
+    assert (left, right, "co_occurs_with") in matches
 
 
 def create_workspace(client: TestClient) -> str:
@@ -197,6 +213,25 @@ def test_relationship_predicates_are_typed(client: TestClient) -> None:
     assert response.status_code == 200
     relationships = response.json()["relationships"]
     assert any(r["relationship_type"] == "affiliated_with" for r in relationships)
+
+
+def test_qualified_sentences_do_not_publish_affirmative_edges(client: TestClient) -> None:
+    workspace_id = create_workspace(client)
+    upload_and_extract_concepts(
+        client, workspace_id, "qualifiers.txt",
+        "Falcon does not utilize Harbor.\n\n"
+        "Orchid might utilize Cedar.\n\n"
+        "If Sparrow utilizes Juniper, the result could change.\n\n"
+        "Quartz utilizes Topaz.",
+    )
+    response = client.post(f"/api/v1/workspaces/{workspace_id}/analyze")
+    assert response.status_code == 200
+    uses_edges = {
+        (edge["source_name"], edge["target_name"])
+        for edge in response.json()["relationships"] if edge["relationship_type"] == "uses"
+    }
+    assert ("quartz", "topaz") in uses_edges
+    assert uses_edges.isdisjoint({("falcon", "harbor"), ("orchid", "cedar"), ("sparrow", "juniper")})
 
 
 def test_subject_predicate_object_directionality(client: TestClient) -> None:

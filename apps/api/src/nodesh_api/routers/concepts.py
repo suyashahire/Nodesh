@@ -18,6 +18,7 @@ from nodesh_api.schemas.concept import (
 from nodesh_api.services.concept_merge import find_merge_suggestions, merge_concepts
 from nodesh_api.services.concepts import analyze_workspace, list_workspace_concepts
 from nodesh_api.services.textrank import build_concept_dossier
+from nodesh_api.services.workspaces import advance_workspace_revision
 
 router = APIRouter(prefix="/api/v1/workspaces/{workspace_id}/concepts", tags=["concepts"])
 
@@ -31,6 +32,8 @@ def extract_workspace_concepts(
     """Rebuild deterministic concept links and workspace topics from documents."""
     require_workspace_write(session, workspace_id)
     documents_analyzed, concepts = analyze_workspace(session, workspace_id, limit=limit)
+    require_workspace(session, workspace_id).concept_limit = limit
+    advance_workspace_revision(session, workspace_id, graph_changed=True)
     session.commit()
     return ConceptExtractionResult(documents_analyzed=documents_analyzed, concepts=concepts)
 

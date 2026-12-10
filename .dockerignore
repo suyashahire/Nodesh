@@ -7,3 +7,6 @@ postgres-data
 *.pyc
 __pycache__
 .env
+.env.*
+**/.env
+**/.env.*

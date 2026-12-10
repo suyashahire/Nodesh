@@ -1,4 +1,5 @@
 import { WorkspaceRequestError } from "./workspace";
+import type { SourceLocation } from "./source";
 
 export type WorkspaceConcept = {
   id: string;
@@ -7,6 +8,9 @@ export type WorkspaceConcept = {
   total_occurrences: number;
   tfidf_score?: number;
   source_documents?: string[];
+  source_document_ids?: string[];
+  aliases?: string[];
+  sense_parent_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -113,6 +117,18 @@ export type ConceptDossier = {
   summary: string;
   key_sentences: string[];
   source_documents: string[];
+  excerpts?: ConceptExcerpt[];
+};
+
+export type ConceptExcerpt = {
+  document_id: string;
+  original_filename: string;
+  quote: string;
+  passage_id: string | null;
+  page_number: number | null;
+  passage_start: number | null;
+  passage_end: number | null;
+  location?: SourceLocation | null;
 };
 
 export async function getConceptDossier({

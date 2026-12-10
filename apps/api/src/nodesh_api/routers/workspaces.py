@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from nodesh_api.database import get_session
 from nodesh_api.models.workspace import Workspace
 from nodesh_api.schemas.workspace import WorkspaceLeaseRequest, WorkspaceRead, WorkspaceStats
+from nodesh_api.services.sample import create_sample_workspace
 from nodesh_api.services.workspaces import (
     create_workspace,
     get_active_workspace,
@@ -21,7 +22,7 @@ from nodesh_api.services.workspaces import (
     release_workspace_lease,
     renew_workspace_lease,
 )
-from nodesh_api.storage import get_uploads_directory
+from nodesh_api.storage import DocumentUploadError, get_uploads_directory
 
 router = APIRouter(prefix="/api/v1/workspaces", tags=["workspaces"])
 logger = logging.getLogger(__name__)
@@ -42,7 +43,23 @@ def require_workspace_write(session: Session, workspace_id: UUID) -> None:
 @router.post("", response_model=WorkspaceRead, status_code=status.HTTP_201_CREATED)
 def create_anonymous_workspace(session: Session = Depends(get_session)) -> WorkspaceRead:
     """Create an anonymous workspace for a new browser session."""
-    return create_workspace(session)
+    workspace = create_workspace(session)
+    session.commit()
+    return workspace
+
+
+@router.post("/sample", response_model=WorkspaceRead, status_code=status.HTTP_201_CREATED)
+def open_sample_workspace(
+    session: Session = Depends(get_session),
+    uploads_directory: Path = Depends(get_uploads_directory),
+) -> WorkspaceRead:
+    """Open a fresh anonymous workspace with analyzed sample PDFs."""
+    try:
+        return create_sample_workspace(session, uploads_directory)
+    except DocumentUploadError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Sample workspace is unavailable"
+        ) from error
 
 
 @router.get("/{workspace_id}", response_model=WorkspaceRead)

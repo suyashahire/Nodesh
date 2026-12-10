@@ -143,6 +143,39 @@ def test_cannot_merge_concept_into_itself_or_across_workspaces(client: TestClien
     assert cross_merge.status_code == 400
 
 
+def test_approved_alias_keeps_canonical_id_after_reanalysis_and_empty_workspace(client: TestClient) -> None:
+    workspace_id = create_workspace(client)
+    base = f"/api/v1/workspaces/{workspace_id}"
+    upload_text_document(client, workspace_id, "canonical.txt", "Harbor uses Falcon.")
+    upload_text_document(client, workspace_id, "alias.txt", "Harbour powers Cedar.")
+    analysis = client.post(f"{base}/analyze").json()
+    concept_ids = {concept["name"]: concept["id"] for concept in analysis["concepts"]}
+    merged = client.post(f"{base}/concepts/merge", json={
+        "source_concept_id": concept_ids["harbour"], "target_concept_id": concept_ids["harbor"],
+    })
+    assert merged.status_code == 200
+    for _ in range(2):
+        analysis = client.post(f"{base}/analyze").json()
+        assert all(concept["name"] != "harbour" for concept in analysis["concepts"])
+        harbor = next(concept for concept in analysis["concepts"] if concept["name"] == "harbor")
+        assert harbor["id"] == concept_ids["harbor"]
+        assert harbor["aliases"] == ["harbour"]
+        assert harbor["document_count"] == 2
+        assert any(edge["source_name"] == "harbor" and edge["target_name"] == "cedar"
+                   and edge["relationship_type"] == "powers" for edge in analysis["relationships"])
+
+    for doc in client.get(f"{base}/documents").json():
+        assert client.delete(f"{base}/documents/{doc['id']}").status_code == 204
+    assert client.get(f"{base}/concepts").json() == []
+    assert client.get(f"{base}/graph").json() == {"nodes": [], "edges": []}
+    assert client.get(f"{base}/stats").json()["concept_count"] == 0
+    upload_text_document(client, workspace_id, "new.txt", "Harbour powers Cedar.")
+    analysis = client.post(f"{base}/analyze").json()
+    harbor = next(concept for concept in analysis["concepts"] if concept["name"] == "harbor")
+    assert harbor["id"] == concept_ids["harbor"]
+    assert harbor["source_documents"] == ["new.txt"]
+
+
 def test_multi_document_comparison(client: TestClient) -> None:
     workspace_id = create_workspace(client)
     upload_text_document(

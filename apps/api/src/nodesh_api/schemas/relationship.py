@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from nodesh_api.schemas.source import SourceLocation
+
 
 class RelationshipRead(BaseModel):
     id: UUID
@@ -27,6 +29,11 @@ class RelationshipEvidenceRead(BaseModel):
     source_occurrences: int
     target_occurrences: int
     snippet: str = ""
+    passage_id: UUID | None = None
+    page_number: int | None = None
+    passage_start: int | None = None
+    passage_end: int | None = None
+    location: SourceLocation | None = None
 
 
 class RelationshipExtractionResult(BaseModel):

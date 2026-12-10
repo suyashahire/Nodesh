@@ -1,14 +1,19 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { analyzeWorkspace } from "../lib/analyze";
+import { cancelAnalysisRun, getLatestAnalysisRun, submitAnalysisRun, type AnalysisRun, type UploadChanges } from "../lib/analyze";
 import { listConcepts, mergeConcepts } from "../lib/concepts";
-import { deleteDocument, getDocumentComparison, listDocuments, uploadDocument } from "../lib/documents";
+import { deleteDocument, documentSourceUrl, getDocumentComparison, listDocuments, uploadDocument, type CsvHeaderMode, type StoredDocument } from "../lib/documents";
 import { getKnowledgeGraph } from "../lib/graph";
+import {
+  applyGraphEdit, getGraphEditState, undoGraphEdit, type EditTarget, type GraphEditAction,
+  type GraphEditPreview, type GraphEditState,
+} from "../lib/graph-edits";
 import {
   createPageLeaseId,
   deleteWorkspace,
+  openSampleWorkspace,
   releaseWorkspaceLease,
   renewWorkspaceLease,
   resumeOrCreateWorkspace,
@@ -27,6 +32,13 @@ import {
   type WorkspaceData,
 } from "../lib/workspace-cache";
 import { KnowledgeGraphView } from "./knowledge-graph";
+import { ComparisonDialog } from "./comparison-dialog";
+import { PassageSearch } from "./passage-search";
+import { UploadChangesNotice } from "./upload-changes";
+import { CsvUploadDialog, DocumentOutlineDialog, PasteTextDialog } from "./document-tools";
+import { GraphEditDialog, UndoGraphEditDialog } from "./graph-edit-dialog";
+import { WorkspaceFiles } from "./workspace-files";
+import type { SectionEvidence } from "../lib/source";
 
 type WorkspaceState =
   | { kind: "loading" }
@@ -36,8 +48,26 @@ type WorkspaceState =
 
 const fetchFresh: typeof fetch = (input, init) => window.fetch(input, { ...init, cache: "no-store" });
 
-async function fetchWorkspaceData(apiBaseUrl: string, workspaceId: string): Promise<WorkspaceData> {
-  const request = { apiBaseUrl, fetchImplementation: fetchFresh, workspaceId };
+const ANALYSIS_STAGES = {
+  preparing: "Preparing documents…",
+  ranking: "Ranking concepts and relationships…",
+  publishing: "Publishing the updated graph…",
+};
+
+function analysisStatus(run: AnalysisRun | null): string | null {
+  switch (run?.status) {
+    case "queued": return run.attempts ? "Analysis queued for retry…" : "Analysis queued…";
+    case "running": return ANALYSIS_STAGES[run.stage ?? "preparing"];
+    case "succeeded": return "Analysis complete";
+    case "cancelled": return "Analysis cancelled";
+    case "superseded": return "Workspace changed during analysis";
+    default: return null;
+  }
+}
+
+async function fetchWorkspaceData(apiBaseUrl: string, workspaceId: string, signal?: AbortSignal): Promise<WorkspaceData> {
+  const fetchImplementation: typeof fetch = (input, init) => fetchFresh(input, { ...init, signal });
+  const request = { apiBaseUrl, fetchImplementation, workspaceId };
   const [documents, concepts, graph, comparison] = await Promise.all([
     listDocuments(request),
     listConcepts(request),
@@ -71,12 +101,28 @@ function getFileFormat(filename: string): string {
   return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "txt";
 }
 
+function ocrSummary(document: StoredDocument): string | null {
+  const coverage = document.ocr_coverage;
+  if (!coverage) return null;
+  const native = (document.pages_with_text ?? 0) - coverage.readable;
+  const unreadable = (document.pages_processed ?? 0) - (document.pages_with_text ?? 0);
+  return [native > 0 ? `${native} native` : null, `${coverage.readable} OCR`,
+    unreadable > 0 ? `${unreadable} unreadable` : null,
+    !coverage.available ? "OCR unavailable" : null,
+    coverage.skipped ? `${coverage.skipped} OCR skipped` : null,
+    coverage.timed_out ? `${coverage.timed_out} timed out` : null].filter(Boolean).join(" · ");
+}
+
 export function WorkspaceStatus() {
   const [state, setState] = useState<WorkspaceState>({ kind: "loading" });
   const [data, setData] = useState<WorkspaceData | null>(null);
   const [connectionError, setConnectionError] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
   const [isMutating, setIsMutating] = useState(false);
+  const [isOpeningSample, setIsOpeningSample] = useState(false);
+  const [sampleError, setSampleError] = useState(false);
+  const sampleRequestRef = useRef<AbortController | null>(null);
+  const importedWorkspaceRef = useRef<Workspace | null>(null);
   const workspaceRef = useRef<Workspace | null>(null);
   const dataRef = useRef<WorkspaceData | null>(null);
   const leaseIdRef = useRef<string | null>(null);
@@ -86,30 +132,73 @@ export function WorkspaceStatus() {
   const concepts = data?.concepts ?? null;
   const graph = data?.graph ?? null;
   const comparison = data?.comparison ?? null;
+  const [graphEditTarget, setGraphEditTarget] = useState<EditTarget | null>(null);
+  const [graphEditHistory, setGraphEditHistory] = useState<{ workspaceId: string; history: GraphEditState } | null>(null);
+  const [undoTarget, setUndoTarget] = useState<GraphEditState | null>(null);
+  const [graphEditNotice, setGraphEditNotice] = useState("");
+  const [isWorkspaceFilesOpen, setIsWorkspaceFilesOpen] = useState(false);
   const [isComparisonOpen, setIsComparisonOpen] = useState(false);
+  const [comparisonRelationshipId, setComparisonRelationshipId] = useState<string>();
+  const [uploadChanges, setUploadChanges] = useState<UploadChanges | null>(null);
+  const [isPassageSearchOpen, setIsPassageSearchOpen] = useState(false);
+  const [isPasteOpen, setIsPasteOpen] = useState(false);
+  const [outlineDocument, setOutlineDocument] = useState<StoredDocument | null>(null);
+  const [sectionFocus, setSectionFocus] = useState<(SectionEvidence & { key: string; title: string }) | null>(null);
+  const scopedGraph = useMemo(() => {
+    if (!graph || !sectionFocus) return graph;
+    const concepts = new Set(sectionFocus.concept_ids);
+    const relationships = new Set(sectionFocus.relationship_ids);
+    return {
+      nodes: graph.nodes.filter((node) => concepts.has(node.id)),
+      edges: graph.edges.filter((edge) => relationships.has(edge.id) && concepts.has(edge.source) && concepts.has(edge.target)),
+    };
+  }, [graph, sectionFocus]);
+  const [requestedConceptId, setRequestedConceptId] = useState<string | null>(null);
+  const clearConceptRequest = useCallback(() => setRequestedConceptId(null), []);
   const [activeDocFilter, setActiveDocFilter] = useState<{ id: string; name: string } | "shared" | null>(null);
 
   const [layoutMode, setLayoutMode] = useState<"force" | "concentric">("force");
   const [isToolbarOpen, setIsToolbarOpen] = useState(true);
   const [isDocumentsOpen, setIsDocumentsOpen] = useState(false);
+  const documentsToggleRef = useRef<HTMLButtonElement>(null);
+  const documentsCloseRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (window.matchMedia?.("(max-width: 900px)").matches) setIsToolbarOpen(false);
+    const narrow = window.matchMedia?.("(max-width: 900px)");
+    if (narrow?.matches) setIsToolbarOpen(false);
+    function closeOnDesktop(event: MediaQueryListEvent) {
+      if (!event.matches) setIsDocumentsOpen(false);
+    }
+    narrow?.addEventListener?.("change", closeOnDesktop);
+    return () => narrow?.removeEventListener?.("change", closeOnDesktop);
   }, []);
 
   useEffect(() => {
     if (!isDocumentsOpen) return;
+    const toggle = documentsToggleRef.current;
+    documentsCloseRef.current?.focus();
     function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") setIsDocumentsOpen(false);
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setIsDocumentsOpen(false);
+      }
     }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
+    window.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape, true);
+      toggle?.focus();
+    };
   }, [isDocumentsOpen]);
 
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingCsv, setPendingCsv] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisRun, setAnalysisRun] = useState<AnalysisRun | null>(null);
+  const [analysisPollVersion, setAnalysisPollVersion] = useState(0);
+  const [isCancellingAnalysis, setIsCancellingAnalysis] = useState(false);
+  const lastAppliedRunId = useRef<string | null>(null);
+  const isAnalyzing = analysisRun?.status === "queued" || analysisRun?.status === "running";
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [isDeletingWorkspace, setIsDeletingWorkspace] = useState(false);
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
@@ -133,6 +222,7 @@ export function WorkspaceStatus() {
   const applyData = useCallback((workspace: Workspace, nextData: WorkspaceData, cache = true) => {
     dataRef.current = nextData;
     setData(nextData);
+    setSectionFocus(null);
     if (cache) writeWorkspaceSnapshot(workspaceStorage(workspace), workspace, nextData);
   }, []);
 
@@ -146,12 +236,31 @@ export function WorkspaceStatus() {
       setData(null);
       setState({ kind: "loading" });
       setIsComparisonOpen(false);
+      setComparisonRelationshipId(undefined);
+      setUploadChanges(null);
+      setGraphEditTarget(null);
+      setGraphEditHistory(null);
+      setUndoTarget(null);
+      setGraphEditNotice("");
+      setIsWorkspaceFilesOpen(false);
+      setIsPassageSearchOpen(false);
+      setIsPasteOpen(false);
+      setPendingCsv(null);
+      setOutlineDocument(null);
+      setSectionFocus(null);
+      setRequestedConceptId(null);
       setActiveDocFilter(null);
       setAnalysisError(null);
+      lastAppliedRunId.current = null;
+      setAnalysisRun(null);
     }
   }, []);
 
   const reconnect = useCallback(() => {
+    sampleRequestRef.current?.abort();
+    setGraphEditTarget(null);
+    setUndoTarget(null);
+    setIsWorkspaceFilesOpen(false);
     connectionEpoch.current += 1;
     const workspace = workspaceRef.current;
     setState(workspace && dataRef.current ? { kind: "reconnecting", workspace } : { kind: "loading" });
@@ -178,7 +287,7 @@ export function WorkspaceStatus() {
       if (controller.signal.aborted) return;
       let workspace: Workspace | undefined;
       try {
-        workspace = await resumeOrCreateWorkspace({
+        workspace = importedWorkspaceRef.current ?? await resumeOrCreateWorkspace({
           apiBaseUrl,
           fetchImplementation: (input, init) => fetchFresh(input, { ...init, signal: controller.signal }),
           storage: sessionStorage,
@@ -208,11 +317,13 @@ export function WorkspaceStatus() {
         const fresh = await fetchWorkspaceData(apiBaseUrl, workspace.id);
         if (controller.signal.aborted) return;
         applyData(workspace, fresh);
+        if (importedWorkspaceRef.current?.id === workspace.id) importedWorkspaceRef.current = null;
         setConnectionError(false);
         setState({ kind: "ready", workspace });
       } catch (error) {
         if (controller.signal.aborted) return;
         if (workspace && error instanceof WorkspaceRequestError && error.status === 404) {
+          if (importedWorkspaceRef.current?.id === workspace.id) importedWorkspaceRef.current = null;
           forgetCurrentWorkspace(workspace.id);
           reconnect();
           return;
@@ -231,6 +342,7 @@ export function WorkspaceStatus() {
 
   useEffect(() => {
     function handlePageHide() {
+      sampleRequestRef.current?.abort();
       const workspace = workspaceRef.current;
       if (workspace?.expires_at && leaseIdRef.current) {
         releaseWorkspaceLease(apiBaseUrl, workspace.id, leaseIdRef.current);
@@ -243,6 +355,7 @@ export function WorkspaceStatus() {
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("pageshow", handlePageShow);
     return () => {
+      sampleRequestRef.current?.abort();
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("pageshow", handlePageShow);
     };
@@ -310,11 +423,65 @@ export function WorkspaceStatus() {
     return () => window.clearTimeout(timer);
   }, [forgetCurrentWorkspace, reconnect, reconnectingWorkspace]);
 
+  const analysisWorkspaceId = state.kind === "ready" ? state.workspace.id : null;
+  useEffect(() => {
+    if (!analysisWorkspaceId || isMutating) return;
+    const controller = new AbortController();
+    void getGraphEditState(apiBaseUrl, analysisWorkspaceId, controller.signal)
+      .then((history) => {
+        if (!controller.signal.aborted && typeof history?.graph_revision === "number") {
+          setGraphEditHistory({ workspaceId: analysisWorkspaceId, history });
+        }
+      }).catch(() => {});
+    return () => controller.abort();
+  }, [analysisWorkspaceId, apiBaseUrl, graph, isMutating]);
+
+  useEffect(() => {
+    if (!analysisWorkspaceId || isMutating) return;
+    const controller = new AbortController();
+    const epoch = connectionEpoch.current;
+    let timer: number | undefined;
+    const canApply = () => !controller.signal.aborted && !mutationRef.current && connectionEpoch.current === epoch;
+
+    async function poll(workspaceId: string) {
+      try {
+        const run = await getLatestAnalysisRun(apiBaseUrl, workspaceId, controller.signal);
+        if (!canApply()) return;
+        if (run?.status === "succeeded" && lastAppliedRunId.current !== run.id) {
+          const fresh = await fetchWorkspaceData(apiBaseUrl, workspaceId, controller.signal);
+          if (!canApply() || workspaceRef.current?.id !== workspaceId) return;
+          applyData(workspaceRef.current, fresh);
+          setUploadChanges(run.upload_changes);
+          lastAppliedRunId.current = run.id;
+        }
+        setAnalysisRun(run);
+        setAnalysisError((current) => run
+          ? (run.status === "failed" ? run.error ?? "Analysis failed. You can retry it." : null)
+          : (current === "Could not check analysis progress. Retrying…" ? null : current));
+        if (run?.status === "queued" || run?.status === "running") {
+          timer = window.setTimeout(() => void poll(workspaceId), 1000);
+        }
+      } catch (error) {
+        if (canApply() && !(error instanceof WorkspaceRequestError && error.status === 404)) {
+          setAnalysisError("Could not check analysis progress. Retrying…");
+          timer = window.setTimeout(() => void poll(workspaceId), 3000);
+        }
+      }
+    }
+
+    void poll(analysisWorkspaceId);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [analysisPollVersion, analysisWorkspaceId, apiBaseUrl, applyData, isMutating]);
+
   async function mutate(
     action: (
       workspaceId: string,
       publish: (next: WorkspaceData, cache?: boolean) => void,
     ) => Promise<void>,
+    { preserveSnapshot = false }: { preserveSnapshot?: boolean } = {},
   ) {
     if (state.kind !== "ready" || mutationRef.current) return;
     const workspace = state.workspace;
@@ -327,53 +494,54 @@ export function WorkspaceStatus() {
     };
     mutationRef.current = true;
     setIsMutating(true);
-    clearWorkspaceSnapshot(workspaceStorage(workspace), workspace.id);
+    setUploadChanges(null);
+    if (!preserveSnapshot) clearWorkspaceSnapshot(workspaceStorage(workspace), workspace.id);
     try {
       await action(workspace.id, publish);
     } finally {
       mutationRef.current = false;
       setIsMutating(false);
+      setAnalysisPollVersion((version) => version + 1);
     }
   }
 
-  async function runAnalysis(
-    workspaceId: string,
-    currentDocuments: WorkspaceData["documents"],
-    publish: (next: WorkspaceData, cache?: boolean) => void,
-  ) {
-    setIsAnalyzing(true);
+  async function queueAnalysis(workspaceId: string, uploadedDocumentId?: string) {
     setAnalysisError(null);
+    const epoch = connectionEpoch.current;
     try {
-      const request = { apiBaseUrl, fetchImplementation: fetchFresh, workspaceId };
-      const result = await analyzeWorkspace(request);
-      const comparison = await getDocumentComparison(request).catch(() => null);
-      publish({ documents: currentDocuments, concepts: result.concepts, graph: result.graph, comparison });
-    } catch (error) {
-      if (error instanceof WorkspaceRequestError && error.status === 404) {
-        forgetCurrentWorkspace(workspaceId);
-        reconnect();
-        return;
-      }
-      setAnalysisError("Automatic analysis failed. Try re-analyzing.");
-      // The document write can succeed even when re-analysis fails.
-      const fresh = await fetchWorkspaceData(apiBaseUrl, workspaceId).catch(() => null);
-      if (fresh) publish(fresh);
-    } finally {
-      setIsAnalyzing(false);
+      const run = await submitAnalysisRun(apiBaseUrl, workspaceId, uploadedDocumentId);
+      if (connectionEpoch.current !== epoch || workspaceRef.current?.id !== workspaceId) return;
+      setAnalysisRun(run);
+    } catch {
+      if (connectionEpoch.current === epoch) setAnalysisError("Could not queue analysis. Try re-analyzing.");
     }
   }
 
-  async function handleFileUpload(file: File) {
+  async function stopCurrentAnalysis() {
+    if (!analysisWorkspaceId || !analysisRun || !isAnalyzing || isCancellingAnalysis) return;
+    setIsCancellingAnalysis(true);
+    try {
+      const run = await cancelAnalysisRun(apiBaseUrl, analysisWorkspaceId, analysisRun.id);
+      setAnalysisRun((current) => current?.id === run.id ? run : current);
+      setAnalysisPollVersion((version) => version + 1);
+    } catch {
+      setAnalysisError("Could not cancel analysis. Try again.");
+    } finally {
+      setIsCancellingAnalysis(false);
+    }
+  }
+
+  async function handleFileUpload(file: File, csvHeaderMode?: CsvHeaderMode) {
     if (state.kind !== "ready" || mutationRef.current || !data) return;
     const dot = file.name.lastIndexOf(".");
     const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : "";
     const maxBytes = 10 * 1024 * 1024;
-    const allowedExtensions = [".pdf", ".docx", ".txt", ".md", ".csv"];
+    const allowedExtensions = [".pdf", ".docx", ".txt", ".md", ".csv", ".png", ".jpg", ".jpeg"];
 
     if (!allowedExtensions.includes(ext) || file.size > maxBytes || data.documents.length >= 25) {
       if (fileInputRef.current) fileInputRef.current.value = "";
       if (!allowedExtensions.includes(ext)) {
-        setUploadError(`Unsupported format '${ext || "unknown"}'. Allowed formats are PDF, DOCX, TXT, MD, and CSV.`);
+        setUploadError(`Unsupported format '${ext || "unknown"}'. Allowed formats are PDF, DOCX, TXT, MD, CSV, PNG, and JPEG.`);
       } else if (file.size > maxBytes) {
         const mbSize = (file.size / (1024 * 1024)).toFixed(1);
         setUploadError(`File is too large (${mbSize}MB). Maximum allowed document size is 10MB.`);
@@ -382,16 +550,21 @@ export function WorkspaceStatus() {
       }
       return;
     }
+    if (ext === ".csv" && !csvHeaderMode) {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setPendingCsv(file);
+      return;
+    }
 
     await mutate(async (workspaceId, publish) => {
       setIsUploading(true);
       setUploadError(null);
       try {
-        const doc = await uploadDocument({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), file, workspaceId });
-        const currentDocuments = [doc, ...data.documents];
-        publish({ ...data, documents: currentDocuments, comparison: null }, false);
+        const doc = await uploadDocument({ apiBaseUrl, fetchImplementation: window.fetch.bind(window), file, workspaceId,
+          autoAnalyze: true, requestId: createPageLeaseId(), csvHeaderMode });
+        const currentDocuments = [doc, ...data.documents.filter((item) => item.id !== doc.id)];
+        publish({ ...data, documents: currentDocuments });
         setIsDocumentsOpen(false);
-        await runAnalysis(workspaceId, currentDocuments, publish);
       } catch (error) {
         setUploadError(error instanceof Error ? error.message : "Upload failed. Please try again.");
       } finally {
@@ -417,8 +590,9 @@ export function WorkspaceStatus() {
           publish({ documents: [], concepts: [], graph: { nodes: [], edges: [] }, comparison: null });
           return;
         }
-        publish({ ...data, documents: remaining, comparison: null }, false);
-        await runAnalysis(workspaceId, remaining, publish);
+        const fresh = await fetchWorkspaceData(apiBaseUrl, workspaceId).catch(() => null);
+        publish(fresh ?? { documents: remaining, concepts: [], graph: { nodes: [], edges: [] }, comparison: null });
+        await queueAnalysis(workspaceId);
       } catch {
         setUploadError("Could not delete document. Please try again.");
       } finally {
@@ -438,6 +612,46 @@ export function WorkspaceStatus() {
       });
       publish(await fetchWorkspaceData(apiBaseUrl, workspaceId));
     });
+  }
+
+  async function updateGraphEdit(request: (workspaceId: string) => Promise<GraphEditState>) {
+    setGraphEditNotice("");
+    await mutate(async (workspaceId, publish) => {
+      const epoch = connectionEpoch.current;
+      const current = () => workspaceRef.current?.id === workspaceId && connectionEpoch.current === epoch;
+      const history = await request(workspaceId);
+      if (!current()) return;
+      setGraphEditTarget(null);
+      setUndoTarget(null);
+      try {
+        publish(await fetchWorkspaceData(apiBaseUrl, workspaceId));
+        if (current()) setGraphEditHistory({ workspaceId, history });
+      } catch {
+        if (current()) {
+          setGraphEditNotice("Graph edit saved. Refresh to see the updated graph.");
+        }
+      }
+    });
+  }
+
+  function handleGraphEdit(action: GraphEditAction, preview: GraphEditPreview) {
+    return updateGraphEdit((workspaceId) => applyGraphEdit(apiBaseUrl, workspaceId, action, preview));
+  }
+
+  function handleGraphUndo(history: GraphEditState) {
+    return updateGraphEdit((workspaceId) => undoGraphEdit(apiBaseUrl, workspaceId, history));
+  }
+
+  function openImportedWorkspace(workspace: Workspace) {
+    const previous = workspaceRef.current;
+    const leaseId = leaseIdRef.current;
+    if (previous) {
+      if (leaseId) releaseWorkspaceLease(apiBaseUrl, previous.id, leaseId);
+      forgetCurrentWorkspace(previous.id);
+    }
+    importedWorkspaceRef.current = workspace;
+    workspaceStorage(workspace).setItem(WORKSPACE_STORAGE_KEY, workspace.id);
+    reconnect();
   }
 
   async function handleWorkspaceDeletion() {
@@ -462,6 +676,53 @@ export function WorkspaceStatus() {
         setIsDeletingWorkspace(false);
       }
     });
+  }
+
+  async function handleOpenSample() {
+    if (state.kind !== "ready" || mutationRef.current || dataRef.current?.documents.length !== 0) return;
+    const previous = state.workspace;
+    const previousLeaseId = leaseIdRef.current;
+    const epoch = connectionEpoch.current;
+    const controller = new AbortController();
+    const leaseId = createPageLeaseId();
+    let sample: Workspace | undefined;
+
+    mutationRef.current = true;
+    sampleRequestRef.current = controller;
+    setIsMutating(true);
+    setIsOpeningSample(true);
+    setSampleError(false);
+
+    try {
+      sample = await openSampleWorkspace(apiBaseUrl, controller.signal);
+      sample = await renewWorkspaceLease(apiBaseUrl, sample.id, leaseId, "resume", controller.signal);
+      const fresh = await fetchWorkspaceData(apiBaseUrl, sample.id, controller.signal);
+      if (controller.signal.aborted || connectionEpoch.current !== epoch) return;
+
+      const storage = safeStorage("sessionStorage");
+      forgetWorkspace(storage, previous.id);
+      forgetWorkspace(safeStorage("localStorage"), previous.id);
+      storage.setItem(WORKSPACE_STORAGE_KEY, sample.id);
+      workspaceRef.current = sample;
+      leaseIdRef.current = leaseId;
+      setUploadError(null);
+      setAnalysisError(null);
+      setGraphEditNotice("");
+      setIsDocumentsOpen(false);
+      applyData(sample, fresh);
+      setState({ kind: "ready", workspace: sample });
+      if (previousLeaseId) releaseWorkspaceLease(apiBaseUrl, previous.id, previousLeaseId);
+    } catch {
+      if (!controller.signal.aborted && connectionEpoch.current === epoch) setSampleError(true);
+    } finally {
+      if (sample && workspaceRef.current?.id !== sample.id) {
+        releaseWorkspaceLease(apiBaseUrl, sample.id, leaseId);
+      }
+      sampleRequestRef.current = null;
+      mutationRef.current = false;
+      setIsMutating(false);
+      setIsOpeningSample(false);
+    }
   }
 
   if (state.kind === "loading") {
@@ -500,6 +761,15 @@ export function WorkspaceStatus() {
 
   const ws = state.workspace;
   const canEdit = state.kind === "ready" && !isMutating;
+  const editHistory = graphEditHistory?.workspaceId === ws.id ? graphEditHistory.history : null;
+  const runStatus = analysisStatus(analysisRun);
+  const changedDocument = documents?.find((document) => document.id === uploadChanges?.document_id);
+
+  function openComparison(relationshipId?: string) {
+    setComparisonRelationshipId(relationshipId);
+    setIsDocumentsOpen(false);
+    setIsComparisonOpen(true);
+  }
   const docCount = documents?.length ?? 0;
   const conceptCount = graph?.nodes.length ?? 0;
   const edgeCount = graph?.edges.length ?? 0;
@@ -508,7 +778,7 @@ export function WorkspaceStatus() {
     <div className="app-shell">
       {/* Hidden Global File Input */}
       <input
-        accept=".pdf,.docx,.txt,.md,.csv,application/pdf,text/plain,text/markdown,text/csv,application/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,application/pdf,text/plain,text/markdown,text/csv,application/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/png,image/jpeg"
         disabled={!canEdit}
         id="document-upload"
         onChange={(e) => {
@@ -540,7 +810,6 @@ export function WorkspaceStatus() {
           <span className="topbar-meta">
             {edgeCount} connections
           </span>
-          {isAnalyzing && <span className="topbar-status-pulse">Analyzing…</span>}
         </div>
 
         <div className="topbar-right">
@@ -548,11 +817,30 @@ export function WorkspaceStatus() {
             aria-controls="document-navigator"
             aria-expanded={isDocumentsOpen}
             className="btn-topbar-secondary mobile-documents-toggle"
+            ref={documentsToggleRef}
             onClick={() => setIsDocumentsOpen((open) => !open)}
             type="button"
           >
             Documents <span className="count-pill">{docCount}</span>
           </button>
+          {docCount > 0 && (
+            <button aria-haspopup="dialog" className="btn-topbar-secondary" disabled={!canEdit}
+              onClick={() => {
+                setIsDocumentsOpen(false);
+                setIsPassageSearchOpen(true);
+              }} type="button">
+              Find text
+            </button>
+          )}
+          {editHistory?.latest && (
+            <button aria-haspopup="dialog" className="btn-topbar-secondary" disabled={!canEdit || Boolean(graphEditNotice)}
+              onClick={() => setUndoTarget(editHistory)} type="button">Undo graph edit</button>
+          )}
+          <button aria-haspopup="dialog" className="btn-topbar-secondary" disabled={!canEdit}
+            onClick={() => {
+              setIsDocumentsOpen(false);
+              setIsWorkspaceFilesOpen(true);
+            }} type="button">Workspace files</button>
           {/* Graph Layout Mode Switcher */}
           <div aria-label="Graph layout mode" className="topbar-mode-toggle" role="group">
             <button
@@ -596,6 +884,38 @@ export function WorkspaceStatus() {
         </div>
       </header>
 
+      {state.kind === "ready" && runStatus && (
+        <div className="workspace-connection-status">
+          <span role="status">{runStatus}</span>
+          {isAnalyzing && (
+            <button className="btn-quiet-action" disabled={isCancellingAnalysis} type="button" onClick={stopCurrentAnalysis}>
+              {isCancellingAnalysis ? "Cancelling…" : "Cancel analysis"}
+            </button>
+          )}
+        </div>
+      )}
+      {state.kind === "ready" && graphEditNotice && (
+        <div className="workspace-connection-status" role="status">
+          <span>{graphEditNotice}</span>
+          <button className="btn-quiet-action" type="button" onClick={() => {
+            setGraphEditNotice("");
+            reconnect();
+          }}>Refresh</button>
+        </div>
+      )}
+
+      {state.kind === "ready" && uploadChanges && changedDocument && graph && (
+        <UploadChangesNotice changes={uploadChanges} filename={changedDocument.original_filename} graph={graph}
+          onDismiss={() => setUploadChanges(null)} />
+      )}
+
+      {sectionFocus && (
+        <div className="workspace-connection-status">
+          <span>Section · {sectionFocus.title}</span>
+          <button className="btn-quiet-action" type="button" onClick={() => setSectionFocus(null)}>Show full graph</button>
+        </div>
+      )}
+
       {state.kind === "reconnecting" && (
         <div className="workspace-connection-status" role="status">
           <span>{connectionError ? "Workspace connection lost." : "Reconnecting…"}</span>
@@ -627,14 +947,17 @@ export function WorkspaceStatus() {
             <button
               aria-label="Close document navigator"
               className="inspector-close mobile-documents-close"
+              ref={documentsCloseRef}
               onClick={() => setIsDocumentsOpen(false)}
               type="button"
             >×</button>
             {documents && documents.length >= 2 && (
               <button
+                aria-haspopup="dialog"
                 className="btn-nav-compare"
-                onClick={() => setIsComparisonOpen(true)}
-                title="Compare concepts across documents"
+                disabled={!canEdit}
+                onClick={() => openComparison()}
+                title="Compare evidence across documents"
                 type="button"
               >
                 Compare
@@ -643,6 +966,11 @@ export function WorkspaceStatus() {
           </div>
 
           {uploadError && <p className="nav-error-banner">{uploadError}</p>}
+          <div className="navigator-source-actions">
+            <button className="btn-quiet-action" disabled={!canEdit} type="button" onClick={() => setIsPasteOpen(true)}>
+              Paste text
+            </button>
+          </div>
 
           {/* When documents exist: clean, quiet list without giant upload box */}
           {documents === null ? (
@@ -681,6 +1009,9 @@ export function WorkspaceStatus() {
               {/* Document List */}
               <ul className="doc-list">
                 {documents.map((doc) => {
+                  const format = getFileFormat(doc.original_filename);
+                  const ocr = ocrSummary(doc);
+                  const image = doc.media_type === "image/png" || doc.media_type === "image/jpeg";
                   const isFiltered =
                     activeDocFilter !== null &&
                     typeof activeDocFilter === "object" &&
@@ -689,29 +1020,45 @@ export function WorkspaceStatus() {
                     <li
                       className={`doc-item${isFiltered ? " doc-item-filtered" : ""}`}
                       key={doc.id}
-                      onClick={() => {
-                        setActiveDocFilter((prev) =>
-                          prev !== null && typeof prev === "object" && prev.id === doc.id
-                            ? null
-                            : { id: doc.id, name: doc.original_filename },
-                        );
-                        setIsDocumentsOpen(false);
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      title="Click to isolate concepts from this document"
                     >
                       <div className="doc-item-body">
-                        <div className="doc-item-title-row">
-                          <span className={`doc-format-tag doc-format-${getFileFormat(doc.original_filename)}`}>
-                            {getFileFormat(doc.original_filename).toUpperCase()}
+                        <button aria-label={`Filter graph by ${doc.original_filename}`} aria-pressed={isFiltered}
+                          className="doc-item-filter" type="button" onClick={() => {
+                            setSectionFocus(null);
+                            setActiveDocFilter((prev) =>
+                              prev !== null && typeof prev === "object" && prev.id === doc.id
+                                ? null
+                                : { id: doc.id, name: doc.original_filename },
+                            );
+                            setIsDocumentsOpen(false);
+                          }}>
+                          <span className="doc-item-title-row">
+                            <span className={`doc-format-tag doc-format-${format}`}>{format.toUpperCase()}</span>
+                            <span className="doc-item-name">{doc.original_filename}</span>
                           </span>
-                          <span className="doc-item-name">{doc.original_filename}</span>
-                        </div>
-                        <div className="doc-item-meta">
-                          <span>{humanSize(doc.size_bytes)}</span>
-                          <span className="meta-bullet">·</span>
-                          <span>{relativeTime(doc.created_at)}</span>
+                          <span className="doc-item-meta">
+                            <span>{humanSize(doc.size_bytes)}</span>
+                            <span className="meta-bullet">·</span>
+                            <span>{relativeTime(doc.created_at)}</span>
+                          </span>
+                          {doc.page_count != null && (
+                            <span className="doc-item-meta">
+                              {image ? "Image processed" : `${doc.pages_processed} of ${doc.page_count} pages processed`}
+                              {doc.pages_with_text != null && doc.pages_with_text < (doc.pages_processed ?? 0)
+                                && ` · ${doc.pages_with_text} with text`}
+                            </span>
+                          )}
+                          {doc.extraction_truncated && <span className="doc-item-meta"
+                            title="Search and graph results cover the extracted portion.">Partial extraction</span>}
+                          {ocr && <span className="doc-item-meta">{ocr}</span>}
+                        </button>
+                        <div className="source-passage-actions">
+                          {["pdf", "docx", "md"].includes(format) && (
+                            <button className="btn-quiet-action" disabled={!canEdit} type="button"
+                              aria-label={`Outline for ${doc.original_filename}`} onClick={() => setOutlineDocument(doc)}>Outline</button>
+                          )}
+                          {image && doc.has_original !== false && <a href={documentSourceUrl(apiBaseUrl, ws.id, doc.id)} className="btn-quiet-action"
+                            target="_blank" rel="noreferrer">Open image</a>}
                         </div>
                       </div>
                       <button
@@ -756,7 +1103,7 @@ export function WorkspaceStatus() {
               )}
 
               {/* Compact drop target strip at bottom of list */}
-              <div
+              <button
                 className={`compact-drop-strip${isDragOver ? " compact-drop-strip-active" : ""}`}
                 onClick={() => fileInputRef.current?.click()}
                 onDragLeave={() => setIsDragOver(false)}
@@ -770,11 +1117,10 @@ export function WorkspaceStatus() {
                   const file = e.dataTransfer.files?.[0];
                   if (file) handleFileUpload(file);
                 }}
-                role="button"
-                tabIndex={0}
+                type="button"
               >
                 <span>{isUploading ? "Extracting concepts…" : "+ Drop or click to add files"}</span>
-              </div>
+              </button>
             </div>
           )}
 
@@ -783,13 +1129,14 @@ export function WorkspaceStatus() {
             {analysisError && <p className="nav-error-banner">{analysisError}</p>}
             <button
               className="btn-quiet-action"
-              disabled={!canEdit || !documents?.length}
+              disabled={!canEdit || !documents?.length || isAnalyzing}
               onClick={() => {
-                if (documents) void mutate((id, publish) => runAnalysis(id, documents, publish));
+                const retryDocument = analysisRun?.status === "failed" ? analysisRun.uploaded_document_id ?? undefined : undefined;
+                if (documents) void mutate((id) => queueAnalysis(id, retryDocument), { preserveSnapshot: true });
               }}
               type="button"
             >
-              {isAnalyzing ? "Re-analyzing…" : "Re-analyze workspace"}
+              {analysisRun?.status === "failed" ? "Retry analysis" : "Re-analyze workspace"}
             </button>
             <button
               className="btn-quiet-danger"
@@ -803,126 +1150,97 @@ export function WorkspaceStatus() {
         </nav>
 
         {/* DOMINANT GRAPH CANVAS WITH CONTEXTUAL INSPECTOR */}
-        <main aria-label="Knowledge graph surface" className="graph-surface-panel">
-          {graph === null ? (
+        <main aria-label="Knowledge graph surface" className="graph-surface-panel" inert={isDocumentsOpen}>
+          {scopedGraph === null ? (
             <div className="graph-loading-state">
               <div className="skeleton-graph skeleton" />
             </div>
+          ) : sectionFocus && !scopedGraph.nodes.length ? (
+            <div className="graph-empty-state"><p className="empty-title">No graph evidence in this section.</p></div>
           ) : (
             <KnowledgeGraphView
               activeDocumentFilter={activeDocFilter}
               apiBaseUrl={state.kind === "ready" ? apiBaseUrl : undefined}
               concepts={concepts ?? []}
-              graph={graph}
+              emptyAction={documents?.length === 0 && (
+                <>
+                  <button className="btn-quiet-action" disabled={!canEdit}
+                    onClick={handleOpenSample} type="button">
+                    {isOpeningSample ? "Opening sample…" : "Try a sample workspace"}
+                  </button>
+                  {sampleError && <span className="empty-subtitle" role="alert">Sample workspace could not be opened. Try again.</span>}
+                </>
+              )}
+              graph={scopedGraph}
               isToolbarOpen={isToolbarOpen}
+              key={`${ws.id}/${sectionFocus?.key ?? "full"}`}
               layoutMode={layoutMode}
-              onClearDocumentFilter={() => setActiveDocFilter(null)}
+              onCompareRelationship={canEdit && docCount >= 2 ? openComparison : undefined}
+              onEditGraph={state.kind === "ready" ? setGraphEditTarget : undefined}
+              graphEditsDisabled={!canEdit || Boolean(graphEditNotice)}
+              graphEditRevision={editHistory?.graph_revision}
+              onConceptFocusHandled={clearConceptRequest}
               onLayoutModeChange={(m) => setLayoutMode(m)}
-              onToggleToolbar={() => setIsToolbarOpen((prev) => !prev)}
               onMergeConcepts={canEdit ? handleMergeConcepts : undefined}
+              requestedConceptId={requestedConceptId}
               workspaceId={ws.id}
             />
           )}
         </main>
       </div>
 
-      {/* Multi-Document Comparison Modal */}
-      {isComparisonOpen && comparison && (
-        <div className="modal-backdrop" onClick={() => setIsComparisonOpen(false)}>
-          <div className="comparison-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="comparison-modal-header">
-              <h3>Document Comparison</h3>
-              <button
-                className="inspector-close"
-                onClick={() => setIsComparisonOpen(false)}
-                type="button"
-              >
-                ×
-              </button>
-            </div>
+      {state.kind === "ready" && graphEditTarget && (
+        <GraphEditDialog apiBaseUrl={apiBaseUrl} workspaceId={ws.id} target={graphEditTarget}
+          onApply={handleGraphEdit} onClose={() => setGraphEditTarget(null)} />
+      )}
+      {state.kind === "ready" && isWorkspaceFilesOpen && graph && (
+        <WorkspaceFiles api={apiBaseUrl} workspaceId={ws.id} graph={graph}
+          onClose={() => setIsWorkspaceFilesOpen(false)} onImport={openImportedWorkspace} />
+      )}
+      {state.kind === "ready" && undoTarget?.latest && (
+        <UndoGraphEditDialog label={undoTarget.latest.label} onClose={() => setUndoTarget(null)}
+          onUndo={() => handleGraphUndo(undoTarget)} />
+      )}
+      {state.kind === "ready" && isPasteOpen && (
+        <PasteTextDialog onClose={() => setIsPasteOpen(false)} onAdd={(file) => {
+          setIsPasteOpen(false);
+          void handleFileUpload(file);
+        }} />
+      )}
+      {state.kind === "ready" && pendingCsv && (
+        <CsvUploadDialog filename={pendingCsv.name} onClose={() => setPendingCsv(null)} onAdd={(mode) => {
+          setPendingCsv(null);
+          void handleFileUpload(pendingCsv, mode);
+        }} />
+      )}
 
-            <div className="comparison-modal-body">
-              {/* Pairwise Overlap Breakdown */}
-              {comparison.pairwise_overlap && comparison.pairwise_overlap.length > 0 && (
-                <div className="comparison-section">
-                  <h4>Document Pair Similarity (Jaccard Overlap)</h4>
-                  <div className="overlap-cards">
-                    {comparison.pairwise_overlap.map((pair, idx) => (
-                      <div className="overlap-card" key={idx}>
-                        <div className="overlap-card-title">
-                          <span>
-                            {pair.doc_a_name} ↔ {pair.doc_b_name}
-                          </span>
-                          <span className="overlap-jaccard">
-                            {Math.round(pair.jaccard_similarity * 100)}% match
-                          </span>
-                        </div>
-                        <span className="overlap-shared-list">
-                          {pair.shared_concept_count} shared concept
-                          {pair.shared_concept_count === 1 ? "" : "s"}:{" "}
-                          {pair.shared_concepts.slice(0, 4).join(", ")}
-                          {pair.shared_concepts.length > 4 ? "…" : ""}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+      {state.kind === "ready" && outlineDocument && (
+        <DocumentOutlineDialog apiBaseUrl={apiBaseUrl} workspaceId={ws.id} documentId={outlineDocument.id}
+          filename={outlineDocument.original_filename} hasOriginal={outlineDocument.has_original !== false}
+          onClose={() => setOutlineDocument(null)}
+          onFocus={(section, evidence) => {
+            setActiveDocFilter(null);
+            setSectionFocus({ ...evidence, key: `${outlineDocument.id}/${section.id}`, title: section.path.join(" › ") });
+            setOutlineDocument(null);
+            setIsDocumentsOpen(false);
+          }} />
+      )}
 
-              {/* Shared Concepts */}
-              <div className="comparison-section">
-                <h4>
-                  Shared Concepts Across Documents ({comparison.shared_concepts?.length ?? 0})
-                </h4>
-                {!comparison.shared_concepts || comparison.shared_concepts.length === 0 ? (
-                  <p className="document-empty">No shared concepts found across documents yet.</p>
-                ) : (
-                  <div className="shared-concept-tags">
-                    {comparison.shared_concepts.map((sc) => (
-                      <span
-                        className="shared-concept-tag"
-                        key={sc.id}
-                        title={`Appears in: ${sc.document_names.join(", ")} (${sc.total_occurrences} mentions)`}
-                      >
-                        {sc.name} <small>({sc.document_count} docs)</small>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
+      {isPassageSearchOpen && state.kind === "ready" && documents && (
+        <PassageSearch apiBaseUrl={apiBaseUrl} documents={documents} graph={graph} workspaceId={ws.id}
+          onClose={() => setIsPassageSearchOpen(false)}
+          onFocusConcept={(id) => {
+            setIsPassageSearchOpen(false);
+            setSectionFocus(null);
+            setActiveDocFilter(null);
+            setRequestedConceptId(id);
+          }} />
+      )}
 
-              {/* Unique concepts per document */}
-              {comparison.documents && comparison.documents.length > 0 && (
-                <div className="comparison-section">
-                  <h4>Distinct Concepts by Document</h4>
-                  <div className="overlap-cards">
-                    {comparison.documents.map((doc) => (
-                      <div className="doc-breakdown-card" key={doc.document_id}>
-                        <span className="doc-breakdown-title">{doc.filename}</span>
-                        <small className="mention-stat">
-                          {doc.total_concepts} total concepts · {doc.unique_concept_count} unique to this document
-                        </small>
-                        <div className="shared-concept-tags" style={{ marginTop: "0.3rem" }}>
-                          {doc.unique_concepts.length === 0 ? (
-                            <span className="document-empty" style={{ fontSize: "0.7rem" }}>
-                              All concepts in this document are shared with others.
-                            </span>
-                          ) : (
-                            doc.unique_concepts.map((cName, idx) => (
-                              <span className="unique-tag" key={idx}>
-                                {cName}
-                              </span>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+      {isComparisonOpen && state.kind === "ready" && documents && documents.length >= 2 && (
+        <ComparisonDialog apiBaseUrl={apiBaseUrl} workspaceId={ws.id} documents={documents} overview={comparison}
+          concepts={concepts ?? []} graph={graph} relationshipId={comparisonRelationshipId}
+          onClose={() => setIsComparisonOpen(false)} />
       )}
     </div>
   );

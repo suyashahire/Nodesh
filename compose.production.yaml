@@ -1,33 +1,73 @@
+name: nodesh-production
+
 services:
-  api:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nodesh}
+      POSTGRES_USER: ${POSTGRES_USER:-nodesh}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a production PostgreSQL password}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  migrate:
+    image: nodesh-api:${NODESH_RELEASE:-local}
     build:
       context: .
       dockerfile: apps/api/Dockerfile
-    environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nodesh}:${POSTGRES_PASSWORD:-nodesh_dev_password}@db:5432/${POSTGRES_DB:-nodesh}
-      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+    environment: &api-environment
+      DATABASE_URL: ${DATABASE_URL:?Set the complete encoded PostgreSQL URL}
+      NODESH_ENV: production
+      WEB_ORIGIN: ${WEB_ORIGIN:?Set the public HTTPS web origin}
       UPLOADS_DIR: /app/uploads
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-0}
+      REQUIRE_OCR: "1"
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
       MAX_WORKSPACE_DOCUMENTS: ${MAX_WORKSPACE_DOCUMENTS:-25}
       MAX_WORKSPACE_STORAGE_BYTES: ${MAX_WORKSPACE_STORAGE_BYTES:-52428800}
     depends_on:
       db:
         condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+
+  api:
+    image: nodesh-api:${NODESH_RELEASE:-local}
+    environment: *api-environment
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["uvicorn", "nodesh_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       - nodesh-uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/readyz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
 
   web:
+    image: nodesh-web:${NODESH_RELEASE:-local}
     build:
       context: .
       dockerfile: apps/web/Dockerfile
       args:
-        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?Set the public HTTPS API URL}
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    restart: unless-stopped
 
 volumes:
+  postgres-data:
   nodesh-uploads:

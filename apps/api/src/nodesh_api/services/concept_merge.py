@@ -7,12 +7,14 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from nodesh_api.models.concept import Concept, DocumentConcept
+from nodesh_api.models.concept import Concept, ConceptAlias, DocumentConcept
 from nodesh_api.models.relationship import ConceptRelationship, RelationshipEvidence
+from nodesh_api.models.workspace import Workspace
 from nodesh_api.schemas.concept import ConceptMergeResult, ConceptMergeSuggestion
-from nodesh_api.services.concepts import _refresh_workspace_aggregates
+from nodesh_api.services.analysis_queue import publish_edit_revision
+from nodesh_api.services.concept_aggregates import refresh_concept_aggregates
 from nodesh_api.services.graph import build_workspace_graph
-from nodesh_api.services.relationships import refresh_relationship_aggregates
+from nodesh_api.services.relationship_aggregates import refresh_relationship_aggregates
 
 
 def find_merge_suggestions(
@@ -22,13 +24,24 @@ def find_merge_suggestions(
     concepts = list(
         session.scalars(
             select(Concept)
-            .where(Concept.workspace_id == workspace_id)
+            .where(Concept.workspace_id == workspace_id, Concept.document_count > 0,
+                   Concept.hidden.is_(False), Concept.sense_parent_id.is_(None))
             .order_by(Concept.name)
         )
     )
 
     suggestions: list[ConceptMergeSuggestion] = []
     seen_pairs: set[tuple[UUID, UUID]] = set()
+    split_parents = set(session.scalars(select(Concept.sense_parent_id).where(
+        Concept.workspace_id == workspace_id, Concept.sense_parent_id.is_not(None),
+    )))
+    edited_endpoints = {identifier for row in session.execute(
+        select(ConceptRelationship.source_concept_id, ConceptRelationship.target_concept_id).where(
+            ConceptRelationship.workspace_id == workspace_id,
+            ConceptRelationship.dismissed.is_(True) | ConceptRelationship.predicate_override.is_not(None),
+        )
+    ) for identifier in row}
+    concepts = [concept for concept in concepts if concept.id not in split_parents]
 
     for i in range(len(concepts)):
         for j in range(i + 1, len(concepts)):
@@ -43,6 +56,8 @@ def find_merge_suggestions(
             else:
                 target, source = cb, ca
 
+            if source.display_name or source.id in edited_endpoints:
+                continue
             pair_key = (source.id, target.id)
             if pair_key in seen_pairs:
                 continue
@@ -92,9 +107,9 @@ def find_merge_suggestions(
                 suggestions.append(
                     ConceptMergeSuggestion(
                         source_concept_id=source.id,
-                        source_name=source.name,
+                        source_name=source.label,
                         target_concept_id=target.id,
-                        target_name=target.name,
+                        target_name=target.label,
                         similarity=score,
                         reason=reason,
                     )
@@ -117,12 +132,35 @@ def merge_concepts(
     source_concept = session.get(Concept, source_concept_id)
     target_concept = session.get(Concept, target_concept_id)
 
-    if source_concept is None or source_concept.workspace_id != workspace_id:
+    if source_concept is None or source_concept.workspace_id != workspace_id or not source_concept.document_count or source_concept.hidden:
         raise ValueError("Source concept not found in workspace")
-    if target_concept is None or target_concept.workspace_id != workspace_id:
+    if target_concept is None or target_concept.workspace_id != workspace_id or not target_concept.document_count or target_concept.hidden:
         raise ValueError("Target concept not found in workspace")
+    if source_concept.sense_parent_id or target_concept.sense_parent_id or session.scalar(
+        select(Concept.id).where(Concept.workspace_id == workspace_id,
+                                 Concept.sense_parent_id.in_((source_concept_id, target_concept_id))).limit(1)
+    ):
+        raise ValueError("Undo the split before merging these concepts")
+    if source_concept.display_name or session.scalar(select(ConceptRelationship.id).where(
+        ConceptRelationship.workspace_id == workspace_id,
+        (ConceptRelationship.source_concept_id == source_concept_id)
+        | (ConceptRelationship.target_concept_id == source_concept_id),
+        ConceptRelationship.dismissed.is_(True) | ConceptRelationship.predicate_override.is_not(None),
+    ).limit(1)):
+        raise ValueError("This merge would remove an edited concept or relationship")
 
     source_occurrences = source_concept.total_occurrences
+    for alias in session.scalars(
+        select(ConceptAlias).where(
+            ConceptAlias.workspace_id == workspace_id, ConceptAlias.concept_id == source_concept_id
+        )
+    ):
+        alias.concept_id = target_concept_id
+    session.add(ConceptAlias(
+        workspace_id=workspace_id,
+        normalized_alias=source_concept.normalized_name,
+        concept_id=target_concept_id,
+    ))
 
     # 1. Reassign DocumentConcept links
     source_doc_links = list(
@@ -131,11 +169,13 @@ def merge_concepts(
         )
     )
     for s_link in source_doc_links:
+        source_aliases = set(s_link.aliases) | {source_concept.normalized_name}
         t_link = session.get(DocumentConcept, (s_link.document_id, target_concept_id))
         if t_link is not None:
             t_link.occurrence_count += s_link.occurrence_count
             t_link.score = max(t_link.score, s_link.score)
             t_link.tfidf_score = max(t_link.tfidf_score, s_link.tfidf_score)
+            t_link.aliases = sorted(set(t_link.aliases) | source_aliases)
             session.delete(s_link)
         else:
             new_link = DocumentConcept(
@@ -144,6 +184,7 @@ def merge_concepts(
                 occurrence_count=s_link.occurrence_count,
                 score=s_link.score,
                 tfidf_score=s_link.tfidf_score,
+                aliases=sorted(source_aliases),
             )
             session.delete(s_link)
             session.flush()
@@ -209,7 +250,11 @@ def merge_concepts(
                 if ex_ev is not None:
                     ex_ev.source_occurrences += source_count
                     ex_ev.target_occurrences += target_count
-                    ex_ev.snippet = ex_ev.snippet or ev.snippet
+                    if ev.snippet and (not ex_ev.snippet or (ev.passage_id and not ex_ev.passage_id)):
+                        ex_ev.snippet = ev.snippet
+                        ex_ev.passage_id = ev.passage_id
+                        ex_ev.passage_start = ev.passage_start
+                        ex_ev.passage_end = ev.passage_end
                     session.delete(ev)
                 else:
                     new_ev = RelationshipEvidence(
@@ -218,6 +263,9 @@ def merge_concepts(
                         source_occurrences=source_count,
                         target_occurrences=target_count,
                         snippet=ev.snippet,
+                        passage_id=ev.passage_id,
+                        passage_start=ev.passage_start,
+                        passage_end=ev.passage_end,
                     )
                     session.delete(ev)
                     session.flush()
@@ -238,17 +286,18 @@ def merge_concepts(
     session.flush()
 
     # 4. Refresh workspace aggregates
-    _refresh_workspace_aggregates(session, workspace_id)
+    refresh_concept_aggregates(session, workspace_id)
     refresh_relationship_aggregates(session, workspace_id)
     session.flush()
 
     # 5. Build updated graph & commit
     graph = build_workspace_graph(session, workspace_id)
+    publish_edit_revision(session, session.get(Workspace, workspace_id))
     session.commit()
 
     return ConceptMergeResult(
         merged_into_concept_id=target_concept.id,
-        merged_concept_name=target_concept.name,
+        merged_concept_name=target_concept.label,
         source_occurrences_merged=source_occurrences,
         new_total_occurrences=target_concept.total_occurrences,
         graph=graph,

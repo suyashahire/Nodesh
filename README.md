@@ -26,19 +26,26 @@ Nodesh uses classical NLP and graph algorithms. It does not call an LLM, generat
 
 | Feature | What you can do |
 | --- | --- |
-| **Multiple documents** | Add PDF, DOCX, TXT, Markdown, and CSV files to the same anonymous workspace. |
+| **Multiple documents** | Add PDF, DOCX, TXT, Markdown, CSV, PNG, and JPEG files or paste text into the same anonymous workspace. |
 | **Interactive graph** | Switch between organic and concentric layouts; pan, zoom, and drag concepts. |
 | **Concept inspector** | Read extractive summaries, occurrence counts, source filenames, and connected concepts. |
-| **Relationship evidence** | Select a connection to inspect supporting text and association metrics. |
-| **Topics and bridges** | Explore automatically grouped concepts and highlight ideas that connect different parts of the graph. |
+| **Relationship evidence** | Open an original PDF page, text paragraph, Word table cell, or CSV row from the inspector and copy a citation with its location. |
+| **Document outline** | Focus the graph on a Markdown or Word heading or a PDF bookmark. |
+| **Local OCR** | Read PNG or JPEG notes and selected scanned PDF pages, with coverage shown per document. |
+| **Topics and bridges** | Expand a topic to browse and open its concepts. Highlight ideas that connect different parts of the graph. |
 | **Connection paths** | Find the shortest path by following directed edges forward and co-occurrence links either way. Inspect the evidence along the way. |
-| **Document comparison** | Compare shared and unique concepts, with pairwise Jaccard overlap. |
-| **Manual merging** | Review likely aliases and merge duplicate concepts without modifying source files. |
+| **Document comparison** | Compare two files side by side, inspect cited agreements and differences, and ask a question to retrieve passages from each file. Concept overlap is available in the same panel. |
+| **Upload changes** | See which concepts and relationships a file added and which existing ones gained evidence. |
+| **Background analysis** | Keep exploring the current graph during analysis. Check progress, cancel a run, or retry a failure. |
+| **Manual merging** | Review likely aliases and merge duplicate concepts. Approved merges survive re-analysis for the life of the workspace. |
 | **Search and filters** | Find concepts, focus on a document, adjust connection strength, and control label density. |
+| **Passage search** | Use **Find text** to search across documents, filter by file, and jump from a highlighted passage to the PDF page or a related graph concept. |
 | **Exports** | Download the graph as JSON or export an image as PNG. |
 | **Mobile layout** | Open documents on demand, use touch zoom controls, and inspect concepts in a bottom sheet. |
 
 ## Try it
+
+Choose **Try a sample workspace** on the empty graph to explore connections across two preloaded PDFs.
 
 1. Open **[nodesh.vercel.app](https://nodesh.vercel.app)**. A workspace is created automatically.
 2. Choose **Add document** and upload a supported file. Analysis runs automatically.
@@ -55,7 +62,7 @@ The API validates uploads and reads their text with `pypdf`, `python-docx`, or t
 
 ### 2. Identify concepts
 
-The extractor normalizes English words, removes stop words, and identifies keywords and repeated two- and three-word phrases. It ranks candidates using logarithmic term frequency, BM25-smoothed inverse document frequency, and phrase weighting. Deduplication reduces redundant phrase components.
+The extractor identifies keywords and phrases, preserves spellings such as `C++` and `Node.js`, and boosts terms in Markdown headings. It ranks concepts using term frequency and exact phrase frequency across passages and documents. An explicitly defined acronym can resolve to its expanded concept. Conflicting definitions stay separate across documents.
 
 ### 3. Build connections
 
@@ -63,7 +70,7 @@ Concepts appearing near one another become relationship candidates. PMI and norm
 
 ### 4. Surface evidence
 
-TextRank ranks relevant source sentences to build short extractive concept summaries. Relationship inspectors show the source passage that supported each relationship.
+TextRank ranks sentences that mention the concept or an observed alias. Concept summaries cite each excerpt, and PDF excerpts link to their source pages. Relationship inspectors show the passage that supported each relationship.
 
 ### 5. Make the graph explorable
 
@@ -125,6 +132,8 @@ uvicorn nodesh_api.main:app --host 0.0.0.0 --port 8000 --reload
 
 API documentation: **[localhost:8000/docs](http://localhost:8000/docs)**.
 
+Local OCR uses `tesseract` with English language data and `pdftoppm` for scanned PDF pages. Both are included in the Docker images. Python-only installations can provide the binaries on `PATH`. The workspace reports unavailable OCR when the binaries are missing.
+
 ### Frontend
 
 Open a second terminal in the repository root:
@@ -137,6 +146,8 @@ NEXT_PUBLIC_API_BASE_URL=http://localhost:8000 npm run dev:web
 Open **[localhost:3000](http://localhost:3000)**.
 
 For PostgreSQL and Docker deployment, see the [deployment guide](docs/DEPLOYMENT.md) and [environment example](.env.example).
+
+Use **Workspace files** to download a Markdown brief with selected citations, save an editable workspace archive, or preview a read-only link. Archives reopen as fresh anonymous workspaces with extracted passages, citations, and graph edits. Original uploaded files stay in the source workspace. Shared links expire after 30 minutes or when the source workspace expires, whichever comes first, and can be revoked early.
 
 ## Checks
 
@@ -154,6 +165,9 @@ npx tsc -p apps/web/tsconfig.json --noEmit
 
 # Production frontend build
 npm run build:web
+
+# Starter engine benchmark against a disposable database
+(cd apps/api && python -m benchmarks.run)
 ```
 
 ## Privacy and current limits
@@ -163,12 +177,10 @@ npm run build:web
 - No account is required. The tab stores a random workspace ID and a snapshot of document metadata, concepts, and the graph. A refresh can show the cached graph while reconnecting. Anyone with the ID can access the active workspace.
 - New workspaces expire about **2 minutes** after a delivered tab-close signal, or **30 minutes** after the last renewal if the signal is lost. The API removes expired records and files on its next cleanup pass while the service is running. Use **Delete workspace** for immediate removal.
 - Workspaces created before session expiry was introduced keep their existing manual deletion behavior and browser-local cache.
-- Current formats are PDF, DOCX, TXT, Markdown, and CSV. Pasted-text ingestion is not implemented.
-- Scanned PDFs require OCR, which is not currently supported. DOCX extraction reads paragraphs; table content is not included.
-- Default extraction limits are the first **50 PDF pages** and **300,000 characters** per document. Longer content is truncated.
+- Default extraction limits are the first **100 PDF pages** and **300,000 characters** per document. The workspace shows how many PDF pages were processed and labels partial extraction.
+- Default OCR limits are **8 scanned pages** per PDF, **45 seconds** per document, and **20 million pixels** per image. The workspace reports native text, OCR results, and unreadable pages when OCR is needed.
 - Uploads are limited to **10 MiB per file** and **25 files per workspace**.
 - Concept extraction is an English-oriented heuristic baseline. Technical punctuation, word variants, and document formatting can affect results.
-- Manual merges apply to the current derived graph. Re-analysis can recreate the original concepts.
 
 Upload safeguards include file-signature checks, DOCX decompression limits, a 250-sentence TextRank cap, and in-process request rate limiting. See the [privacy notes](docs/PRIVACY.md) for more context.
 

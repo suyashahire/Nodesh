@@ -1,5 +1,6 @@
 from collections.abc import Generator
 from pathlib import Path
+from collections import defaultdict
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from nodesh_api.database import Base, get_session
+from nodesh_api import main
 from nodesh_api.main import app
 from nodesh_api.models.concept import Concept, DocumentConcept  # noqa: F401
 from nodesh_api.models.document import Document  # noqa: F401
@@ -17,7 +19,14 @@ from nodesh_api.storage import get_uploads_directory
 
 
 @pytest.fixture
-def client(tmp_path: Path) -> Generator[TestClient, None, None]:
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]:
+    async def idle_worker(stop):
+        await stop.wait()
+
+    monkeypatch.setattr(main, "analysis_worker_loop", idle_worker)
+    # The production rate limiter uses a process-wide history for each client IP.
+    for history in ("_request_history", "_upload_history", "_analyze_history"):
+        monkeypatch.setattr(main, history, defaultdict(list))
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},

@@ -33,18 +33,16 @@ def compare_workspace_documents(
     concept_docs: dict[UUID, list[UUID]] = defaultdict(list)
     concept_map: dict[UUID, Concept] = {}
 
-    for doc in documents:
-        dc_rows = list(
-            session.scalars(
-                select(DocumentConcept).where(DocumentConcept.document_id == doc.id)
-            )
-        )
-        for dc in dc_rows:
-            concept = session.get(Concept, dc.concept_id)
-            if concept is not None:
-                concept_map[concept.id] = concept
-                doc_concepts[doc.id].add((concept.id, concept.name))
-                concept_docs[concept.id].append(doc.id)
+    links = session.execute(
+        select(DocumentConcept.document_id, Concept)
+        .join(Concept, Concept.id == DocumentConcept.concept_id)
+        .where(Concept.workspace_id == workspace_id, Concept.hidden.is_(False),
+               DocumentConcept.document_id.in_([doc.id for doc in documents]))
+    )
+    for document_id, concept in links:
+        concept_map[concept.id] = concept
+        doc_concepts[document_id].add((concept.id, concept.label))
+        concept_docs[concept.id].append(document_id)
 
     doc_id_to_filename = {doc.id: doc.original_filename for doc in documents}
 
@@ -56,7 +54,7 @@ def compare_workspace_documents(
             shared_concepts_list.append(
                 SharedConceptOverview(
                     id=concept.id,
-                    name=concept.name,
+                    name=concept.label,
                     document_count=len(doc_ids),
                     total_occurrences=concept.total_occurrences,
                     document_ids=doc_ids,
@@ -87,10 +85,10 @@ def compare_workspace_documents(
     # 3. Pairwise Document Overlap
     pairwise_overlaps: list[DocumentPairOverlap] = []
     for doc_a, doc_b in combinations(documents, 2):
-        names_a = {c_name for _, c_name in doc_concepts[doc_a.id]}
-        names_b = {c_name for _, c_name in doc_concepts[doc_b.id]}
-        shared_names = sorted(list(names_a & names_b))
-        union_count = len(names_a | names_b)
+        ids_a = {concept_id for concept_id, _ in doc_concepts[doc_a.id]}
+        ids_b = {concept_id for concept_id, _ in doc_concepts[doc_b.id]}
+        shared_names = sorted(concept_map[concept_id].label for concept_id in ids_a & ids_b)
+        union_count = len(ids_a | ids_b)
         jaccard = round(len(shared_names) / union_count, 3) if union_count > 0 else 0.0
 
         pairwise_overlaps.append(

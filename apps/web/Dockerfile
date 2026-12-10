@@ -14,6 +14,9 @@ ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL \
 
 RUN npm run build:web
 
+RUN chown -R node:node /app/apps/web/.next
+USER node
+
 EXPOSE 3000
 
 CMD ["npm", "--workspace", "@nodesh/web", "run", "start"]

@@ -1,6 +1,7 @@
 """Safe local storage for source documents."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,9 @@ SUPPORTED_DOCUMENT_TYPES = {
     },
     ".txt": {"text/plain", "application/octet-stream"},
     ".md": {"text/markdown", "text/plain", "application/octet-stream"},
+    ".png": {"image/png", "application/octet-stream"},
+    ".jpg": {"image/jpeg", "application/octet-stream"},
+    ".jpeg": {"image/jpeg", "application/octet-stream"},
     ".csv": {
         "text/csv",
         "application/csv",
@@ -39,6 +43,7 @@ class StoredUpload:
     path: Path
     storage_key: str
     size_bytes: int
+    digest: str = ""
 
 
 def get_uploads_directory() -> Path:
@@ -55,12 +60,24 @@ def delete_workspace_storage(uploads_directory: Path, workspace_id: UUID) -> Non
         shutil.rmtree(workspace_directory)
 
 
+def document_storage_path(uploads_directory: Path, workspace_id: UUID, storage_key: str) -> Path:
+    root = uploads_directory.resolve()
+    workspace_directory = (root / str(workspace_id)).resolve()
+    path = (root / storage_key).resolve()
+    if workspace_directory.parent != root or path.parent != workspace_directory:
+        raise ValueError("Invalid document storage path")
+    return path
+
+
 CANONICAL_MEDIA_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".txt": "text/plain",
     ".md": "text/markdown",
     ".csv": "text/csv",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
 }
 
 
@@ -71,7 +88,7 @@ def validate_upload(file: UploadFile) -> tuple[str, str]:
     suffix = Path(file.filename).suffix.lower()
     accepted_media_types = SUPPORTED_DOCUMENT_TYPES.get(suffix)
     if accepted_media_types is None:
-        raise DocumentUploadError("Supported formats are PDF, DOCX, TXT, Markdown, and CSV")
+        raise DocumentUploadError("Supported formats are PDF, DOCX, TXT, Markdown, CSV, PNG, and JPEG")
 
     declared_media_type = file.content_type or "application/octet-stream"
     if declared_media_type not in accepted_media_types:
@@ -95,6 +112,12 @@ def _validate_file_signature(suffix: str, chunk: bytes) -> None:
         # DOCX is an OpenXML ZIP archive starting with PK\x03\x04
         if not chunk.startswith(b"PK\x03\x04"):
             raise DocumentUploadError("Invalid DOCX document: missing PK zip signature header")
+
+    elif suffix == ".png" and not chunk.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise DocumentUploadError("Invalid PNG image signature")
+
+    elif suffix in {".jpg", ".jpeg"} and not chunk.startswith(b"\xff\xd8\xff"):
+        raise DocumentUploadError("Invalid JPEG image signature")
 
     elif suffix in {".txt", ".md", ".csv"}:
         # Reject executable / binary payloads disguised as text
@@ -134,6 +157,7 @@ def store_upload(
     storage_name = f"{uuid4()}{suffix}"
     destination = workspace_directory / storage_name
     size_bytes = 0
+    digest = sha256()
     header_verified = False
 
     try:
@@ -150,6 +174,7 @@ def store_upload(
                         f" (uploaded {size_bytes} bytes)"
                     )
                 output.write(chunk)
+                digest.update(chunk)
     except Exception:
         destination.unlink(missing_ok=True)
         raise
@@ -164,4 +189,5 @@ def store_upload(
         path=destination,
         storage_key=str(destination.relative_to(uploads_directory)),
         size_bytes=size_bytes,
+        digest=digest.hexdigest(),
     )
