@@ -14,10 +14,11 @@ ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL \
 
 RUN npm run build:web
 RUN npm prune --omit=dev
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 RUN chown -R node:node /app/apps/web/.next
 USER node
 
 EXPOSE 3000
 
-CMD ["npm", "--workspace", "@nodesh/web", "run", "start"]
+CMD ["node", "/app/node_modules/next/dist/bin/next", "start", "/app/apps/web"]
