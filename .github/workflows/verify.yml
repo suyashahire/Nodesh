@@ -65,8 +65,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: docker build -f apps/api/Dockerfile -t nodesh-api:ci .
-      - run: docker build -f apps/web/Dockerfile --build-arg NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000 -t nodesh-web:ci .
+      - run: docker build --pull -f apps/api/Dockerfile -t nodesh-api:ci .
+      - run: docker build --pull -f apps/web/Dockerfile --build-arg NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000 -t nodesh-web:ci .
       - name: Start release images
         run: |
           docker run -d --rm --name nodesh-api -p 8000:8000 \
