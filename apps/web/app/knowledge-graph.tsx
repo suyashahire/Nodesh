@@ -1,19 +1,25 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
+import { forceLayout } from "../lib/force-layout";
+import { RelationshipSource } from "./relationship-source";
+import type { EditTarget } from "../lib/graph-edits";
+import type { SnapshotCitation } from "../lib/portability";
+import type { GraphWorkerRequest } from "../lib/graph-worker";
+import { downloadFile } from "../lib/portability";
+import { serializeGraphSvg } from "../lib/graph-image";
 import {
   computeBetweennessCentrality,
+  bridgeIdsFromScores,
   concentricLayout,
   deriveClusterTopics,
-  findBridgeConceptIds,
+  detectClusters,
   findShortestPath,
   type GraphEdge,
-  type GraphNode,
   type GraphPath,
   type KnowledgeGraph,
   type PositionedNode,
-  type TopicCluster,
 } from "../lib/graph";
 import {
   ConceptDossier,
@@ -33,6 +39,8 @@ const WIDTH = 960;
 const HEIGHT = 640;
 const CENTER_X = WIDTH / 2;
 const CENTER_Y = HEIGHT / 2;
+const LARGE_GRAPH = 100;
+const EMPTY_SCORES = new Map<string, number>();
 
 // Subdued, calm editorial palette tailored for warm paper / parchment canvas
 export const CLUSTER_THEMES = [
@@ -44,158 +52,6 @@ export const CLUSTER_THEMES = [
   { stroke: "#3f7370", fill: "#eaf5f4", text: "#214a47" }, // River Pine
   { stroke: "#8f5244", fill: "#faeee9", text: "#5f3025" }, // Faded Terracotta
 ];
-
-function detectClusters(nodes: GraphNode[], edges: GraphEdge[]): Map<string, number> {
-  const nodeIndex = new Map(nodes.map((n, i) => [n.id, i]));
-  const labels = nodes.map((_, i) => i);
-
-  for (let iter = 0; iter < 4; iter++) {
-    for (let i = 0; i < nodes.length; i++) {
-      const neighborWeights = new Map<number, number>();
-      neighborWeights.set(labels[i], 1.0);
-
-      for (const edge of edges) {
-        const si = nodeIndex.get(edge.source);
-        const ti = nodeIndex.get(edge.target);
-        if (si === undefined || ti === undefined) continue;
-
-        if (si === i) {
-          const l = labels[ti];
-          neighborWeights.set(l, (neighborWeights.get(l) ?? 0) + Math.max(edge.strength, 1));
-        } else if (ti === i) {
-          const l = labels[si];
-          neighborWeights.set(l, (neighborWeights.get(l) ?? 0) + Math.max(edge.strength, 1));
-        }
-      }
-
-      let maxWeight = -1;
-      let bestLabel = labels[i];
-      for (const [l, weight] of neighborWeights.entries()) {
-        if (weight > maxWeight) {
-          maxWeight = weight;
-          bestLabel = l;
-        }
-      }
-      labels[i] = bestLabel;
-    }
-  }
-
-  const uniqueLabels = Array.from(new Set(labels));
-  const labelToCluster = new Map(uniqueLabels.map((l, idx) => [l, idx]));
-
-  const result = new Map<string, number>();
-  for (let i = 0; i < nodes.length; i++) {
-    result.set(nodes[i].id, labelToCluster.get(labels[i]) ?? 0);
-  }
-  return result;
-}
-
-function forceLayout(nodes: GraphNode[], edges: GraphEdge[], iterations = 90): PositionedNode[] {
-  if (nodes.length === 0) return [];
-  if (nodes.length === 1) {
-    return [{ ...nodes[0], x: CENTER_X, y: CENTER_Y }];
-  }
-
-  const positioned: (PositionedNode & { vx: number; vy: number })[] = nodes.map((node, i) => {
-    const angle = i * 2.399963;
-    const r = Math.min(WIDTH, HEIGHT) * 0.36 * Math.sqrt((i + 0.5) / Math.max(nodes.length, 1));
-    return {
-      ...node,
-      x: CENTER_X + Math.cos(angle) * r,
-      y: CENTER_Y + Math.sin(angle) * r,
-      vx: 0,
-      vy: 0,
-    };
-  });
-
-  const nodeIndex = new Map(positioned.map((n, i) => [n.id, i]));
-  const deg = new Array(nodes.length).fill(0);
-  for (const edge of edges) {
-    const si = nodeIndex.get(edge.source);
-    const ti = nodeIndex.get(edge.target);
-    if (si !== undefined && ti !== undefined) {
-      deg[si]++;
-      deg[ti]++;
-    }
-  }
-
-  const minDist = 110;
-
-  for (let iter = 0; iter < iterations; iter++) {
-    const alpha = Math.max(0.04, 1 - iter / iterations);
-
-    // Repulsion
-    for (let i = 0; i < positioned.length; i++) {
-      for (let j = i + 1; j < positioned.length; j++) {
-        const dx = positioned[j].x - positioned[i].x;
-        const dy = positioned[j].y - positioned[i].y;
-        const dist = Math.max(Math.hypot(dx, dy), 1);
-        const force = (45000 / (dist * dist)) * alpha;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        positioned[i].vx -= fx;
-        positioned[i].vy -= fy;
-        positioned[j].vx += fx;
-        positioned[j].vy += fy;
-
-        if (dist < minDist) {
-          const overlap = (minDist - dist) / dist;
-          const push = overlap * 0.45 * alpha;
-          positioned[i].vx -= dx * push;
-          positioned[i].vy -= dy * push;
-          positioned[j].vx += dx * push;
-          positioned[j].vy += dy * push;
-
-          if (iter > iterations * 0.5) {
-            const hardPush = (minDist - dist) * 0.25;
-            const nx = dx / dist;
-            const ny = dy / dist;
-            positioned[i].x -= nx * hardPush;
-            positioned[i].y -= ny * hardPush;
-            positioned[j].x += nx * hardPush;
-            positioned[j].y += ny * hardPush;
-          }
-        }
-      }
-    }
-
-    // Springs
-    for (const edge of edges) {
-      const si = nodeIndex.get(edge.source);
-      const ti = nodeIndex.get(edge.target);
-      if (si === undefined || ti === undefined) continue;
-      const dx = positioned[ti].x - positioned[si].x;
-      const dy = positioned[ti].y - positioned[si].y;
-      const dist = Math.max(Math.hypot(dx, dy), 1);
-      const targetDist = 180;
-      const degreeFactor = Math.sqrt(Math.max(deg[si], 1) * Math.max(deg[ti], 1));
-      const kSpring = (0.06 / Math.max(1, degreeFactor * 0.35)) * alpha;
-      const spring = (dist - targetDist) * kSpring;
-      const fx = (dx / dist) * spring;
-      const fy = (dy / dist) * spring;
-      positioned[si].vx += fx;
-      positioned[si].vy += fy;
-      positioned[ti].vx -= fx;
-      positioned[ti].vy -= fy;
-    }
-
-    // Centering gravity
-    for (const node of positioned) {
-      node.vx += (CENTER_X - node.x) * 0.006 * alpha;
-      node.vy += (CENTER_Y - node.y) * 0.006 * alpha;
-    }
-
-    // Bounds & velocity damping
-    for (const node of positioned) {
-      node.x = Math.max(80, Math.min(WIDTH - 80, node.x + node.vx));
-      node.y = Math.max(70, Math.min(HEIGHT - 70, node.y + node.vy));
-      node.vx *= 0.65;
-      node.vy *= 0.65;
-    }
-  }
-
-  return positioned.map(({ vx, vy, ...node }) => node);
-}
 
 function truncateLabel(label: string, isExpanded: boolean): string {
   if (isExpanded || label.length <= 18) return label;
@@ -220,18 +76,41 @@ function highlightKeywords(text: string, kw1: string, kw2: string) {
   });
 }
 
+function useGraphWorker<T>(request: GraphWorkerRequest | null): T | undefined {
+  const [result, setResult] = useState<{ request: GraphWorkerRequest; value: T }>();
+  useEffect(() => {
+    if (!request || typeof Worker === "undefined") return;
+    try {
+      const worker = new Worker(new URL("../lib/graph-worker.ts", import.meta.url));
+      worker.onmessage = (event: MessageEvent<T>) => setResult({ request, value: event.data });
+      worker.onerror = () => worker.terminate();
+      worker.postMessage(request);
+      return () => worker.terminate();
+    } catch {
+      // The graph remains navigable with concentric placement and default radii.
+    }
+  }, [request]);
+  return result?.request === request ? result.value : undefined;
+}
+
 export function KnowledgeGraphView({
   graph,
   apiBaseUrl,
   workspaceId,
   selectedConnectionId,
   onClearConnection,
+  onCompareRelationship,
+  onEditGraph,
+  graphEditsDisabled,
+  graphEditRevision,
+  sharedCitations,
+  requestedConceptId,
+  onConceptFocusHandled,
   onMergeConcepts,
   activeDocumentFilter,
-  onClearDocumentFilter,
   concepts,
+  emptyAction,
   isToolbarOpen = true,
-  onToggleToolbar,
   layoutMode: controlledLayoutMode,
   onLayoutModeChange,
 }: {
@@ -240,15 +119,22 @@ export function KnowledgeGraphView({
   workspaceId?: string;
   selectedConnectionId?: string | null;
   onClearConnection?: () => void;
+  onCompareRelationship?: (id: string) => void;
+  onEditGraph?: (target: EditTarget) => void;
+  graphEditsDisabled?: boolean;
+  graphEditRevision?: number;
+  sharedCitations?: SnapshotCitation[];
+  requestedConceptId?: string | null;
+  onConceptFocusHandled?: () => void;
   onMergeConcepts?: (sourceId: string, targetId: string) => Promise<void>;
   activeDocumentFilter?: { id: string; name: string } | "shared" | null;
-  onClearDocumentFilter?: () => void;
   concepts?: WorkspaceConcept[];
+  emptyAction?: React.ReactNode;
   isToolbarOpen?: boolean;
-  onToggleToolbar?: () => void;
   layoutMode?: "force" | "concentric";
   onLayoutModeChange?: (mode: "force" | "concentric") => void;
 }) {
+  const graphDescriptionId = useId();
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -271,7 +157,7 @@ export function KnowledgeGraphView({
   const [manualTargetId, setManualTargetId] = useState("");
 
   // Topic cluster filter and Connection Path Finder
-  const [activeTopicClusterId, setActiveTopicClusterId] = useState<number | null>(null);
+  const [activeTopicNodeId, setActiveTopicNodeId] = useState<string | null>(null);
   const [activePath, setActivePath] = useState<GraphPath | null>(null);
   const [isPathFinderOpen, setIsPathFinderOpen] = useState(false);
   const [pathTargetId, setPathTargetId] = useState("");
@@ -300,6 +186,10 @@ export function KnowledgeGraphView({
     hasMoved: boolean;
   } | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [exportError, setExportError] = useState("");
+  const inspectorRef = useRef<HTMLElement | null>(null);
+  const inspectorOpener = useRef<HTMLElement | SVGElement | null>(null);
+  const focusInspector = useRef(false);
   const touchPointersRef = useRef(new Map<number, { x: number; y: number }>());
   const pinchRef = useRef<{
     distance: number;
@@ -311,6 +201,21 @@ export function KnowledgeGraphView({
 
   const maxStrength = Math.max(...graph.edges.map((edge) => edge.strength), 1);
   const effectiveMinimumStrength = Math.min(minimumStrength, Math.ceil(maxStrength));
+  const closeInspector = useCallback(() => {
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    onClearConnection?.();
+    const opener = inspectorOpener.current;
+    if (opener?.isConnected) opener.focus();
+    else svgRef.current?.focus();
+    inspectorOpener.current = null;
+  }, [onClearConnection]);
+
+  useEffect(() => {
+    if (!focusInspector.current || !inspectorRef.current) return;
+    focusInspector.current = false;
+    inspectorRef.current.querySelector("button")?.focus();
+  }, [selectedNodeId, selectedEdgeId]);
 
   // Sync selected connection from parent (e.g. document filter or external trigger)
   useEffect(() => {
@@ -323,14 +228,14 @@ export function KnowledgeGraphView({
   // Global hotkey '/' to focus search, and 'Escape' to deselect/close inspector
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "/" && document.activeElement !== searchInputRef.current) {
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest("dialog[open]"))) return;
+      if (e.key === "/" && searchInputRef.current && !(e.target instanceof Element &&
+        e.target.closest("input, textarea, select, [contenteditable]"))) {
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === "Escape") {
         if (selectedNodeId !== null || selectedEdgeId !== null) {
-          setSelectedNodeId(null);
-          setSelectedEdgeId(null);
-          if (onClearConnection) onClearConnection();
+          closeInspector();
         } else if (activePath !== null) {
           setActivePath(null);
         } else if (searchQuery) {
@@ -341,7 +246,7 @@ export function KnowledgeGraphView({
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedNodeId, selectedEdgeId, activePath, searchQuery, onClearConnection]);
+  }, [selectedNodeId, selectedEdgeId, activePath, searchQuery, closeInspector]);
 
   // Fetch relationship evidence when an edge is selected
   useEffect(() => {
@@ -371,7 +276,7 @@ export function KnowledgeGraphView({
     return () => {
       isCurrent = false;
     };
-  }, [selectedEdgeId, apiBaseUrl, workspaceId]);
+  }, [selectedEdgeId, apiBaseUrl, workspaceId, graphEditRevision]);
 
   // Fetch concept dossier (classical TextRank summary) when a node is selected
   useEffect(() => {
@@ -401,7 +306,7 @@ export function KnowledgeGraphView({
     return () => {
       isCurrent = false;
     };
-  }, [selectedNodeId, apiBaseUrl, workspaceId]);
+  }, [selectedNodeId, apiBaseUrl, workspaceId, graphEditRevision]);
 
   // Fetch merge suggestions for the workspace
   useEffect(() => {
@@ -491,17 +396,20 @@ export function KnowledgeGraphView({
     return deg;
   }, [graph.nodes, visibleEdges]);
 
-  const forceNodes = useMemo(
-    () => forceLayout(graph.nodes, graph.edges),
-    [graph.nodes, graph.edges],
-  );
-
   const concentricNodes = useMemo(
     () => concentricLayout(graph.nodes, visibleEdges, WIDTH, HEIGHT),
     [graph.nodes, visibleEdges],
   );
 
-  const computedNodes = layoutMode === "concentric" ? concentricNodes : forceNodes;
+  const largeGraph = graph.nodes.length >= LARGE_GRAPH;
+  const forceRequest = useMemo<GraphWorkerRequest | null>(() => layoutMode === "force" && largeGraph
+    ? { kind: "layout", nodes: graph.nodes, edges: graph.edges, width: WIDTH, height: HEIGHT } : null,
+  [layoutMode, largeGraph, graph.nodes, graph.edges]);
+  const workerNodes = useGraphWorker<PositionedNode[]>(forceRequest);
+  const forceNodes = useMemo(() => layoutMode === "force" && !largeGraph
+    ? forceLayout(graph.nodes, graph.edges, WIDTH, HEIGHT) : undefined,
+  [layoutMode, largeGraph, graph.nodes, graph.edges]);
+  const computedNodes = layoutMode === "concentric" ? concentricNodes : forceNodes ?? workerNodes ?? concentricNodes;
 
   const nodes = useMemo(() => {
     if (customPositions.size === 0) return computedNodes;
@@ -527,7 +435,8 @@ export function KnowledgeGraphView({
         }
       } else {
         const c = conceptById.get(node.id);
-        if (c?.source_documents?.includes(activeDocumentFilter.name)) {
+        if (c?.source_document_ids?.includes(activeDocumentFilter.id) ??
+            c?.source_documents?.includes(activeDocumentFilter.name)) {
           matches.add(node.id);
         }
       }
@@ -537,15 +446,17 @@ export function KnowledgeGraphView({
 
   // Community Detection (Clusters)
   const nodeClusters = useMemo(
-    () => detectClusters(graph.nodes, visibleEdges),
-    [graph.nodes, visibleEdges],
+    () => detectClusters(graph.nodes, graph.edges),
+    [graph.nodes, graph.edges],
   );
 
   // Auto-named Topic Clusters for legend filter
   const topicClusters = useMemo(
-    () => deriveClusterTopics(graph.nodes, visibleEdges, nodeClusters),
-    [graph.nodes, visibleEdges, nodeClusters],
+    () => deriveClusterTopics(graph.nodes, graph.edges, nodeClusters),
+    [graph.nodes, graph.edges, nodeClusters],
   );
+  const activeTopic = topicClusters.find((topic) => activeTopicNodeId !== null && topic.nodeIds.includes(activeTopicNodeId));
+  const activeTopicClusterId = activeTopic?.id ?? null;
 
   // Active path node/edge lookups
   const pathNodeIds = useMemo(() => new Set(activePath?.nodeIds ?? []), [activePath]);
@@ -564,14 +475,17 @@ export function KnowledgeGraphView({
   }, [visibleEdges, activePath, pathEdgeIds]);
 
   // Betweenness Centrality & Bridge Concept Detection
-  const betweennessScores = useMemo(
-    () => computeBetweennessCentrality(graph.nodes, visibleEdges),
-    [graph.nodes, visibleEdges],
-  );
+  const centralityRequest = useMemo<GraphWorkerRequest | null>(() => largeGraph
+    ? { kind: "centrality", nodes: graph.nodes, edges: visibleEdges } : null,
+  [largeGraph, graph.nodes, visibleEdges]);
+  const workerScores = useGraphWorker<Map<string, number>>(centralityRequest);
+  const localScores = useMemo(() => largeGraph ? EMPTY_SCORES : computeBetweennessCentrality(graph.nodes, visibleEdges),
+    [largeGraph, graph.nodes, visibleEdges]);
+  const betweennessScores = workerScores ?? localScores;
 
   const bridgeNodeIds = useMemo(
-    () => findBridgeConceptIds(graph.nodes, visibleEdges),
-    [graph.nodes, visibleEdges],
+    () => bridgeIdsFromScores(betweennessScores),
+    [betweennessScores],
   );
 
   const presets = useMemo(() => {
@@ -653,21 +567,32 @@ export function KnowledgeGraphView({
   const searchMatches = useMemo(() => {
     if (!isSearchActive) return new Set<string>();
     const query = searchQuery.trim().toLowerCase();
-    return new Set(nodes.filter((n) => n.label.toLowerCase().includes(query)).map((n) => n.id));
-  }, [searchQuery, isSearchActive, nodes]);
+    return new Set(nodes.filter((node) =>
+      [node.label, ...(conceptById.get(node.id)?.aliases ?? [])].some((name) => name.toLowerCase().includes(query)),
+    ).map((node) => node.id));
+  }, [searchQuery, isSearchActive, nodes, conceptById]);
+
+  const focusConcept = useCallback((nodeId: string) => {
+    const node = nodeById.get(nodeId);
+    if (!node) return;
+    if (activeTopic && !activeTopic.nodeIds.includes(nodeId)) setActiveTopicNodeId(null);
+    setActivePath(null);
+    setSelectedNodeId(node.id);
+    setSelectedEdgeId(null);
+    setPan({ x: CENTER_X - node.x * zoom, y: CENTER_Y - node.y * zoom });
+  }, [activeTopic, nodeById, zoom]);
+
+  useEffect(() => {
+    if (!requestedConceptId || !nodeById.has(requestedConceptId)) return;
+    setSearchQuery("");
+    focusConcept(requestedConceptId);
+    onConceptFocusHandled?.();
+  }, [focusConcept, nodeById, onConceptFocusHandled, requestedConceptId]);
 
   function handleSearchKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter" && searchMatches.size > 0) {
       const firstMatchId = Array.from(searchMatches)[0];
-      const matchNode = nodeById.get(firstMatchId);
-      if (matchNode) {
-        setSelectedNodeId(matchNode.id);
-        setSelectedEdgeId(null);
-        setPan({
-          x: CENTER_X - matchNode.x * zoom,
-          y: CENTER_Y - matchNode.y * zoom,
-        });
-      }
+      focusConcept(firstMatchId);
     } else if (e.key === "Escape") {
       setSearchQuery("");
       searchInputRef.current?.blur();
@@ -840,6 +765,7 @@ export function KnowledgeGraphView({
       // Ignore
     }
     if (!hasMoved) {
+      inspectorOpener.current = event.currentTarget;
       setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
       setSelectedEdgeId(null);
       if (onClearConnection) onClearConnection();
@@ -848,8 +774,41 @@ export function KnowledgeGraphView({
 
   function handleEdgeClick(event: React.MouseEvent, edge: GraphEdge) {
     event.stopPropagation();
+    if (event.currentTarget instanceof SVGElement) inspectorOpener.current = event.currentTarget;
     setSelectedEdgeId((prev) => (prev === edge.id ? null : edge.id));
     setSelectedNodeId(null);
+  }
+
+  function inspectWithKeyboard(event: React.KeyboardEvent<SVGElement>, nodeId: string | null, edgeId: string | null) {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    inspectorOpener.current = event.currentTarget;
+    focusInspector.current = true;
+    if (nodeId === selectedNodeId && edgeId === selectedEdgeId) {
+      focusInspector.current = false;
+      inspectorRef.current?.querySelector("button")?.focus();
+    } else {
+      setSelectedNodeId(nodeId);
+      setSelectedEdgeId(edgeId);
+      onClearConnection?.();
+    }
+  }
+
+  function moveGraphFocus(event: React.KeyboardEvent<SVGSVGElement>) {
+    const forward = event.key === "ArrowRight" || event.key === "ArrowDown";
+    const backward = event.key === "ArrowLeft" || event.key === "ArrowUp";
+    if (!forward && !backward && event.key !== "Home" && event.key !== "End") return;
+    const targets = [
+      ...event.currentTarget.querySelectorAll<SVGElement>(".graph-node[role=button]"),
+      ...event.currentTarget.querySelectorAll<SVGElement>(".graph-edge[role=button]"),
+    ];
+    if (!targets.length) return;
+    const from = targets.findIndex((target) => target === event.target);
+    let next = forward ? from + 1 : from < 0 ? targets.length - 1 : from - 1;
+    if (event.key === "Home") next = 0;
+    if (event.key === "End") next = targets.length - 1;
+    event.preventDefault();
+    targets[(next + targets.length) % targets.length].focus();
   }
 
   function handleWheel(event: React.WheelEvent<SVGSVGElement>) {
@@ -882,7 +841,7 @@ export function KnowledgeGraphView({
     setSearchQuery("");
     setFilterBridgesOnly(false);
     setCustomPositions(new Map());
-    setActiveTopicClusterId(null);
+    setActiveTopicNodeId(null);
     setActivePath(null);
     setIsPathFinderOpen(false);
     setPathTargetId("");
@@ -902,32 +861,37 @@ export function KnowledgeGraphView({
     URL.revokeObjectURL(url);
   }
 
-  function handleExportPNG() {
-    if (!svgRef.current) return;
-    const serializer = new XMLSerializer();
-    const svgStr = serializer.serializeToString(svgRef.current);
-    const canvas = document.createElement("canvas");
-    canvas.width = WIDTH * 2;
-    canvas.height = HEIGHT * 2;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const img = new Image();
-    const blob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-
-    img.onload = () => {
-      ctx.fillStyle = "#f2efe9";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      URL.revokeObjectURL(url);
-      const pngUrl = canvas.toDataURL("image/png");
-      const downloadLink = document.createElement("a");
-      downloadLink.href = pngUrl;
-      downloadLink.download = "nodesh-knowledge-graph.png";
-      downloadLink.click();
-    };
-    img.src = url;
+  async function handleExportPNG() {
+    const svg = svgRef.current;
+    if (!svg) return;
+    setExportError("");
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = WIDTH * 2;
+      canvas.height = HEIGHT * 2;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+      const serialized = serializeGraphSvg(svg, canvas.width, canvas.height);
+      const url = URL.createObjectURL(new Blob([serialized], { type: "image/svg+xml;charset=utf-8" }));
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = reject;
+          image.src = url;
+        });
+        ctx.fillStyle = getComputedStyle(svg).getPropertyValue("--surface-sunken").trim() || "#f2efe9";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!png) throw new Error("PNG encoding failed");
+        downloadFile(png, "nodesh-knowledge-graph.png");
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      setExportError("Could not export the graph as PNG. Try again.");
+    }
   }
 
   const sortedNodes = useMemo(() => {
@@ -954,6 +918,7 @@ export function KnowledgeGraphView({
       <div className="graph-empty-state">
         <p className="empty-title">Knowledge graph empty</p>
         <span className="empty-subtitle">Upload files in the document navigator to construct your knowledge map.</span>
+        {emptyAction}
       </div>
     );
   }
@@ -1113,7 +1078,7 @@ export function KnowledgeGraphView({
                 <button className="btn-quiet-action" onClick={resetView} title="Reset camera pan and zoom" type="button">
                   Reset
                 </button>
-                <button className="btn-quiet-action" onClick={handleExportPNG} title="Download canvas PNG image" type="button">
+                <button className="btn-quiet-action" onClick={() => void handleExportPNG()} title="Download canvas PNG image" type="button">
                   PNG
                 </button>
                 <button className="btn-quiet-action" onClick={handleExportJSON} title="Download graph JSON file" type="button">
@@ -1121,15 +1086,16 @@ export function KnowledgeGraphView({
                 </button>
               </div>
             </div>
+            {exportError && <p role="alert">{exportError}</p>}
 
-            {/* Subdued Topic Clusters Legend Bar (Only shown when > 1 cluster) */}
-            {topicClusters.length > 1 && (
+            {topicClusters.length > 0 && (
               <div aria-label="Topic cluster filters" className="topic-legend-strip" role="navigation">
                 <span className="topic-legend-caption">Topics:</span>
                 <div className="topic-chips-scroll">
                   <button
                     className={`topic-pill${activeTopicClusterId === null ? " topic-pill-active" : ""}`}
-                    onClick={() => setActiveTopicClusterId(null)}
+                    aria-pressed={!activeTopic}
+                    onClick={() => setActiveTopicNodeId(null)}
                     type="button"
                   >
                     All ({nodes.length})
@@ -1141,11 +1107,13 @@ export function KnowledgeGraphView({
                       <button
                         className={`topic-pill${isClusterActive ? " topic-pill-active" : ""}`}
                         key={cluster.id}
-                        onClick={() =>
-                          setActiveTopicClusterId((prev) =>
-                            prev === cluster.id ? null : cluster.id,
-                          )
-                        }
+                        aria-expanded={isClusterActive}
+                        onClick={() => {
+                          setActiveTopicNodeId(isClusterActive ? null : cluster.nodeIds[0]);
+                          setActivePath(null);
+                          setSelectedEdgeId(null);
+                          if (selectedNodeId && !cluster.nodeIds.includes(selectedNodeId)) setSelectedNodeId(null);
+                        }}
                         style={
                           isClusterActive
                             ? {
@@ -1170,6 +1138,21 @@ export function KnowledgeGraphView({
                 </div>
               </div>
             )}
+            {activeTopic && (
+              <div aria-label={`Concepts in ${activeTopic.name}`} className="topic-concepts" role="group">
+                {activeTopic.nodeIds.map((nodeId) => (
+                  <button
+                    aria-pressed={selectedNodeId === nodeId}
+                    className="quiet-chip"
+                    key={nodeId}
+                    onClick={() => focusConcept(nodeId)}
+                    type="button"
+                  >
+                    {nodeById.get(nodeId)?.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -1177,6 +1160,7 @@ export function KnowledgeGraphView({
         <div className="graph-canvas-container">
           <svg
             aria-label="Interactive concept network"
+            aria-describedby={graphDescriptionId}
             className="graph-canvas"
             onPointerDownCapture={handleTouchPointerDown}
             onPointerMoveCapture={handleTouchPointerMove}
@@ -1192,12 +1176,15 @@ export function KnowledgeGraphView({
             onPointerMove={handleCanvasPointerMove}
             onPointerUp={handleCanvasPointerUp}
             onPointerCancel={handleCanvasPointerUp}
+            onKeyDown={moveGraphFocus}
             onWheel={handleWheel}
             preserveAspectRatio="xMidYMid meet"
             ref={svgRef}
-            role="img"
+            role="group"
+            tabIndex={0}
             viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
           >
+            <desc id={graphDescriptionId}>Use the arrow keys to move among concepts and connections. Press Enter to open the inspector.</desc>
             <defs>
               <marker
                 id="graph-arrow"
@@ -1323,11 +1310,16 @@ export function KnowledgeGraphView({
                 return (
                   <React.Fragment key={edge.id}>
                     <line
+                      aria-label={`${source.label} ${formatPredicate(edge.relationship_type)} ${target.label}`}
+                      aria-pressed={isSelectedEdge}
                       className={`graph-edge${isPathEdge ? " graph-edge-path" : isHighlighted ? " graph-edge-highlighted" : ""}${
                         isDimmed ? " graph-edge-dimmed" : ""
                       }`}
                       markerEnd={markerUrl}
                       onClick={(e) => handleEdgeClick(e, edge)}
+                      onKeyDown={(event) => inspectWithKeyboard(event, null, edge.id)}
+                      role="button"
+                      tabIndex={-1}
                       strokeDasharray={isPathEdge ? "4 3" : undefined}
                       strokeWidth={
                         isPathEdge
@@ -1425,21 +1417,19 @@ export function KnowledgeGraphView({
 
                 return (
                   <g
+                    aria-label={node.label}
+                    aria-pressed={isSelected}
                     className={`graph-node${isPathNode ? " graph-node-path" : ""}${
                       isSelected || isConnectedToSelectedEdge ? " graph-node-selected" : ""
                     }${isNeighbor ? " graph-node-neighbor" : ""}${isDimmed ? " graph-node-dimmed" : ""}`}
                     key={node.id}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        setSelectedNodeId(node.id === selectedNodeId ? null : node.id);
-                      }
-                    }}
+                    onKeyDown={(event) => inspectWithKeyboard(event, node.id, null)}
                     onPointerDown={(event) => handleNodePointerDown(event, node)}
                     onPointerEnter={() => setHoveredNodeId(node.id)}
                     onPointerLeave={() => setHoveredNodeId(null)}
                     onPointerUp={(event) => handleNodePointerUp(event, node)}
                     role="button"
-                    tabIndex={0}
+                    tabIndex={-1}
                   >
                     {/* Bridge Concept Subtle Ring */}
                     {bridgeNodeIds.has(node.id) && (
@@ -1673,7 +1663,7 @@ export function KnowledgeGraphView({
 
       {/* CONTEXTUAL RIGHT-SIDE INSPECTOR DRAWER */}
       {isInspectorOpen && (
-        <aside aria-label="Inspector" className="context-inspector">
+        <aside aria-label="Inspector" className="context-inspector" ref={inspectorRef}>
           {/* Selected Edge Inspector */}
           {selectedEdge && (
             <div className="inspector-content">
@@ -1688,10 +1678,7 @@ export function KnowledgeGraphView({
                 <button
                   aria-label="Close inspector"
                   className="inspector-close-btn"
-                  onClick={() => {
-                    setSelectedEdgeId(null);
-                    if (onClearConnection) onClearConnection();
-                  }}
+                  onClick={closeInspector}
                   type="button"
                 >
                   ×
@@ -1726,16 +1713,40 @@ export function KnowledgeGraphView({
 
               <div className="inspector-section">
                 <h4 className="inspector-section-label">Document Evidence</h4>
-                {isLoadingEvidence ? (
+                {onEditGraph && (
+                  <button aria-haspopup="dialog" className="btn-quiet-action" disabled={graphEditsDisabled}
+                    onClick={() => onEditGraph({
+                      kind: "relationship", id: selectedEdge.id, predicate: selectedEdge.relationship_type,
+                      label: `${nodeById.get(selectedEdge.source)?.label} → ${nodeById.get(selectedEdge.target)?.label}`,
+                    })} type="button">Edit relationship</button>
+                )}
+                {onCompareRelationship && (
+                  <button aria-haspopup="dialog" className="btn-quiet-action"
+                    onClick={() => onCompareRelationship(selectedEdge.id)} type="button">Compare evidence</button>
+                )}
+                {sharedCitations ? (
+                  <div className="evidence-stack">
+                    {sharedCitations.filter((citation) => citation.relationship_id === selectedEdge.id).map((citation, index) => (
+                      <div className="evidence-card" key={index}>
+                        <span className="doc-source-tag">{[citation.filename, citation.locator].filter(Boolean).join(", ")}</span>
+                        <blockquote className="evidence-quote">{citation.quote}</blockquote>
+                      </div>
+                    ))}
+                    {!sharedCitations.some((citation) => citation.relationship_id === selectedEdge.id) &&
+                      <p className="inspector-empty-text">No excerpts were shared for this connection.</p>}
+                  </div>
+                ) : isLoadingEvidence ? (
                   <div className="skeleton skeleton-evidence" />
                 ) : !evidence || evidence.length === 0 ? (
                   <p className="inspector-empty-text">No direct context snippet recorded for this connection.</p>
                 ) : (
                   <div className="evidence-stack">
-                    {evidence.map((ev, idx) => (
-                      <div className="evidence-card" key={idx}>
+                    {evidence.map((ev) => (
+                      <div className="evidence-card" key={`${selectedEdge.id}/${ev.document_id}/${ev.passage_id ?? ""}`}>
                         <div className="evidence-header-row">
-                          <span className="doc-source-tag">{ev.original_filename}</span>
+                          <span className="doc-source-tag">
+                            {ev.original_filename}{ev.page_number != null && ` · Page ${ev.page_number}`}
+                          </span>
                           <span className="mention-stat-text">
                             {ev.source_occurrences} × {ev.target_occurrences} co-mentions
                           </span>
@@ -1753,6 +1764,8 @@ export function KnowledgeGraphView({
                         ) : (
                           <p className="evidence-empty-note">Co-occurs within the document structure.</p>
                         )}
+                        <RelationshipSource apiBaseUrl={apiBaseUrl} workspaceId={workspaceId} evidence={ev}
+                          quote={ev.snippet} />
                       </div>
                     ))}
                   </div>
@@ -1779,7 +1792,7 @@ export function KnowledgeGraphView({
                 <button
                   aria-label="Close inspector"
                   className="inspector-close-btn"
-                  onClick={() => setSelectedNodeId(null)}
+                  onClick={closeInspector}
                   type="button"
                 >
                   ×
@@ -1791,23 +1804,46 @@ export function KnowledgeGraphView({
                 {selectedNode.document_count} document{selectedNode.document_count === 1 ? "" : "s"} · {selectedNode.total_occurrences} mentions
                 {selectedNode.tfidf_score ? ` · TF-IDF ${selectedNode.tfidf_score}` : ""}
               </p>
+              {onEditGraph && (
+                <button aria-haspopup="dialog" className="btn-quiet-action" disabled={graphEditsDisabled}
+                  onClick={() => onEditGraph({
+                    kind: "concept", id: selectedNode.id, label: selectedNode.label,
+                    canSplit: !conceptById.get(selectedNode.id)?.sense_parent_id,
+                  })} type="button">Edit concept</button>
+              )}
 
               {/* Concept Dossier (TextRank Extractive Summary) */}
               <div className="inspector-section">
                 <div className="dossier-headline">
                   <h4 className="inspector-section-label">Summary Dossier</h4>
-                  {dossier?.source_documents && dossier.source_documents.length > 0 && (
+                  {!dossier?.excerpts?.length && dossier?.source_documents && dossier.source_documents.length > 0 && (
                     <span className="dossier-file-sources">
                       from {dossier.source_documents.join(", ")}
                     </span>
                   )}
                 </div>
+                {Boolean(conceptById.get(selectedNode.id)?.aliases?.length) && (
+                  <p className="inspector-meta-line">
+                    Also appears as {conceptById.get(selectedNode.id)?.aliases?.join(", ")}
+                  </p>
+                )}
                 {isLoadingDossier ? (
                   <div className="skeleton skeleton-evidence" />
+                ) : dossier?.excerpts?.length ? (
+                  <div className="evidence-stack">
+                    {dossier.excerpts.map((excerpt, index) => (
+                      <div className="evidence-card" key={`${selectedNode.id}/${excerpt.document_id}/${index}`}>
+                        <span className="doc-source-tag">
+                          {excerpt.original_filename}{excerpt.page_number != null && ` · Page ${excerpt.page_number}`}
+                        </span>
+                        <blockquote className="evidence-quote">{excerpt.quote}</blockquote>
+                        <RelationshipSource apiBaseUrl={apiBaseUrl} workspaceId={workspaceId} evidence={excerpt}
+                          quote={excerpt.quote} />
+                      </div>
+                    ))}
+                  </div>
                 ) : dossier?.summary ? (
-                  <blockquote className="dossier-quote-text">
-                    &ldquo;{dossier.summary}&rdquo;
-                  </blockquote>
+                  <p className="dossier-quote-text">{dossier.summary}</p>
                 ) : (
                   <p className="inspector-empty-text">
                     Referenced in document context without distinct multi-sentence narrative.

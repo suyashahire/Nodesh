@@ -1,0 +1,89 @@
+%PDF-1.3
+%‚„œ”
+1 0 obj
+<<
+/Producer (pypdf)
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 2
+/Kids [ 4 0 R 6 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+>>
+endobj
+4 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 612 792 ]
+/Parent 2 0 R
+/Contents 5 0 R
+>>
+endobj
+5 0 obj
+<<
+/Length 325
+>>
+stream
+BT /F1 12 Tf 48 740 Td 18 TL (Soil moisture) Tj T* () Tj T* (Straw mulch improves soil moisture. Volunteers compared soil moisture in a) Tj T* (bare bed and a bed covered with straw mulch.) Tj T* () Tj T* (The team checked soil moisture on two dry mornings. The bed covered with) Tj T* (straw mulch stayed damp longer.) Tj ET
+endstream
+endobj
+6 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 612 792 ]
+/Parent 2 0 R
+/Contents 7 0 R
+>>
+endobj
+7 0 obj
+<<
+/Length 342
+>>
+stream
+BT /F1 12 Tf 48 740 Td 18 TL (Friday watering) Tj T* () Tj T* (Drip irrigation uses rainwater. The crew used rainwater on Friday and) Tj T* (measured soil moisture before opening the valve.) Tj T* () Tj T* (Drip irrigation improves soil moisture. The crew ran the drip irrigation) Tj T* (lines one at a time to make the rainwater last.) Tj ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000054 00000 n 
+0000000119 00000 n 
+0000000168 00000 n 
+0000000349 00000 n 
+0000000725 00000 n 
+0000000906 00000 n 
+trailer
+<<
+/Size 8
+/Root 3 0 R
+/Info 1 0 R
+>>
+startxref
+1299
+%%EOF

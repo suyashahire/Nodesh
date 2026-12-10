@@ -9,9 +9,11 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from nodesh_api.models.analysis import AnalysisRun
 from nodesh_api.models.concept import Concept
 from nodesh_api.models.document import Document
-from nodesh_api.models.relationship import ConceptRelationship
+from nodesh_api.models.relationship import ConceptRelationship, visible_relationship
+from nodesh_api.models.snapshot import GraphSnapshot
 from nodesh_api.models.workspace import Workspace
 from nodesh_api.schemas.workspace import WorkspaceStats
 from nodesh_api.storage import delete_workspace_storage
@@ -24,8 +26,7 @@ CLOSE_GRACE = timedelta(minutes=2)
 def create_workspace(session: Session) -> Workspace:
     workspace = Workspace(expires_at=datetime.now(timezone.utc) + SESSION_LEASE)
     session.add(workspace)
-    session.commit()
-    session.refresh(workspace)
+    session.flush()
     return workspace
 
 
@@ -50,6 +51,27 @@ def lock_active_workspace(session: Session, workspace_id: UUID) -> bool:
         .values(last_active_at=now)
     )
     return result.rowcount == 1
+
+
+def advance_workspace_revision(
+    session: Session, workspace_id: UUID, *, input_changed: bool = False, graph_changed: bool = False,
+    publishing_run: UUID | None = None,
+) -> tuple[int, int]:
+    """Advance revisions and invalidate outstanding work under the workspace write lock."""
+    input_revision, graph_revision = session.execute(
+        update(Workspace).where(Workspace.id == workspace_id)
+        .values(input_revision=Workspace.input_revision + int(input_changed),
+                graph_revision=Workspace.graph_revision + int(graph_changed))
+        .returning(Workspace.input_revision, Workspace.graph_revision)
+    ).one()
+    obsolete = update(AnalysisRun).where(
+        AnalysisRun.workspace_id == workspace_id, AnalysisRun.status.in_(("queued", "running")),
+    )
+    if publishing_run is not None:
+        obsolete = obsolete.where(AnalysisRun.id != publishing_run)
+    session.execute(obsolete.values(status="superseded", stage=None, finished_at=datetime.now(timezone.utc),
+                                    lease_token=None, lease_until=None))
+    return input_revision, graph_revision
 
 
 def renew_workspace_lease(
@@ -122,6 +144,8 @@ def purge_expired_workspace(
 
 
 def purge_expired_workspaces(session: Session, uploads_directory: Path) -> None:
+    session.execute(delete(GraphSnapshot).where(GraphSnapshot.expires_at <= datetime.now(timezone.utc)))
+    session.commit()
     expired_ids = list(
         session.scalars(select(Workspace.id).where(Workspace.expires_at <= datetime.now(timezone.utc)))
     )
@@ -130,7 +154,7 @@ def purge_expired_workspaces(session: Session, uploads_directory: Path) -> None:
         try:
             purge_expired_workspace(session, workspace_id, uploads_directory)
         except (OSError, ValueError, SQLAlchemyError):
-            logger.exception("Could not clean up expired workspace %s", workspace_id)
+            logger.warning("Could not clean up an expired workspace")
 
 
 def get_workspace_stats(session: Session, workspace_id: UUID) -> WorkspaceStats:
@@ -139,12 +163,14 @@ def get_workspace_stats(session: Session, workspace_id: UUID) -> WorkspaceStats:
         select(func.count()).select_from(Document).where(Document.workspace_id == workspace_id)
     ) or 0
     concept_count = session.scalar(
-        select(func.count()).select_from(Concept).where(Concept.workspace_id == workspace_id)
+        select(func.count()).select_from(Concept).where(
+            Concept.workspace_id == workspace_id, Concept.document_count > 0, Concept.hidden.is_(False)
+        )
     ) or 0
     relationship_count = session.scalar(
         select(func.count())
         .select_from(ConceptRelationship)
-        .where(ConceptRelationship.workspace_id == workspace_id)
+        .where(ConceptRelationship.workspace_id == workspace_id, visible_relationship())
     ) or 0
     total_characters = session.scalar(
         select(func.coalesce(func.sum(Document.extracted_characters), 0))

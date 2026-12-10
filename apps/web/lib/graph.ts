@@ -116,8 +116,11 @@ export function findBridgeConceptIds(
   edges: GraphEdge[],
   maxBridges = 5,
 ): Set<string> {
-  const scores = computeBetweennessCentrality(nodes, edges);
-  const nonZero = Array.from(scores.entries()).filter(([_, score]) => score > 0);
+  return bridgeIdsFromScores(computeBetweennessCentrality(nodes, edges), maxBridges);
+}
+
+export function bridgeIdsFromScores(scores: Map<string, number>, maxBridges = 5): Set<string> {
+  const nonZero = Array.from(scores.entries()).filter(([, score]) => score > 0);
   if (nonZero.length === 0) return new Set<string>();
 
   nonZero.sort((a, b) => b[1] - a[1]);
@@ -401,4 +404,50 @@ export async function getKnowledgeGraph({
     throw new WorkspaceRequestError("Graph request failed", response.status);
   }
   return response.json() as Promise<KnowledgeGraph>;
+}
+
+export function detectClusters(nodes: GraphNode[], edges: GraphEdge[]): Map<string, number> {
+  nodes = [...nodes].sort((a, b) => a.id.localeCompare(b.id));
+  const nodeIndex = new Map(nodes.map((n, i) => [n.id, i]));
+  const labels = nodes.map((_, i) => i);
+  const neighbors = nodes.map(() => [] as { index: number; weight: number }[]);
+  for (const edge of edges) {
+    const source = nodeIndex.get(edge.source);
+    const target = nodeIndex.get(edge.target);
+    if (source === undefined || target === undefined) continue;
+    const weight = Math.max(edge.strength, 1);
+    neighbors[source].push({ index: target, weight });
+    neighbors[target].push({ index: source, weight });
+  }
+
+  for (let iter = 0; iter < 4; iter++) {
+    for (let i = 0; i < nodes.length; i++) {
+      const neighborWeights = new Map<number, number>();
+      neighborWeights.set(labels[i], 1.0);
+
+      for (const { index, weight } of neighbors[i]) {
+        const label = labels[index];
+        neighborWeights.set(label, (neighborWeights.get(label) ?? 0) + weight);
+      }
+
+      let maxWeight = -1;
+      let bestLabel = labels[i];
+      for (const [l, weight] of neighborWeights.entries()) {
+        if (weight > maxWeight || (weight === maxWeight && l < bestLabel)) {
+          maxWeight = weight;
+          bestLabel = l;
+        }
+      }
+      labels[i] = bestLabel;
+    }
+  }
+
+  const uniqueLabels = Array.from(new Set(labels));
+  const labelToCluster = new Map(uniqueLabels.map((l, idx) => [l, idx]));
+
+  const result = new Map<string, number>();
+  for (let i = 0; i < nodes.length; i++) {
+    result.set(nodes[i].id, labelToCluster.get(labels[i]) ?? 0);
+  }
+  return result;
 }

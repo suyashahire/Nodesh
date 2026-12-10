@@ -1,0 +1,89 @@
+%PDF-1.3
+%‚„œ”
+1 0 obj
+<<
+/Producer (pypdf)
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 2
+/Kids [ 4 0 R 6 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+>>
+endobj
+4 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 612 792 ]
+/Parent 2 0 R
+/Contents 5 0 R
+>>
+endobj
+5 0 obj
+<<
+/Length 371
+>>
+stream
+BT /F1 12 Tf 48 740 Td 18 TL (Rainwater collection) Tj T* () Tj T* (Rainwater storage uses a covered tank. The tank collects rainwater from the) Tj T* (shed roof. An overflow pipe diverts rainwater into a gravel basin.) Tj T* () Tj T* (The water plan gives priority to rainwater storage in spring. Volunteers) Tj T* (check the rainwater storage level each morning.) Tj ET
+endstream
+endobj
+6 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 612 792 ]
+/Parent 2 0 R
+/Contents 7 0 R
+>>
+endobj
+7 0 obj
+<<
+/Length 320
+>>
+stream
+BT /F1 12 Tf 48 740 Td 18 TL (Drip irrigation) Tj T* () Tj T* (Drip irrigation uses rainwater. The team checks the rainwater level before) Tj T* (running drip irrigation.) Tj T* () Tj T* (Drip irrigation improves soil moisture. The team measures soil moisture in) Tj T* (each bed before and after drip irrigation.) Tj ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000054 00000 n 
+0000000119 00000 n 
+0000000168 00000 n 
+0000000349 00000 n 
+0000000771 00000 n 
+0000000952 00000 n 
+trailer
+<<
+/Size 8
+/Root 3 0 R
+/Info 1 0 R
+>>
+startxref
+1323
+%%EOF

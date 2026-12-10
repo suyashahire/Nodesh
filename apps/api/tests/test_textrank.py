@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from benchmarks.fixtures import build_pdf
 from nodesh_api.services.textrank import run_textrank
 
 
@@ -72,3 +73,20 @@ def test_concept_dossier_not_found(client: TestClient) -> None:
     fake_id = "00000000-0000-0000-0000-000000000000"
     resp = client.get(f"/api/v1/workspaces/{workspace_id}/concepts/{fake_id}/dossier")
     assert resp.status_code == 404
+
+
+def test_concept_dossier_cites_pdf_passages_and_matches_aliases(client: TestClient) -> None:
+    base = f"/api/v1/workspaces/{create_workspace(client)}"
+    pdf = build_pdf(["A handbook for workspace exploration.", "Retrieval Augmented Generation (RAG) uses Harbor.", "RAG improves retrieval quality."])
+    uploaded = client.post(f"{base}/documents", files={"file": ("guide.pdf", pdf, "application/pdf")})
+    assert uploaded.status_code == 201
+    analysis = client.post(f"{base}/analyze").json()
+    concept = next(c for c in analysis["concepts"] if c["name"] == "retrieval augmented generation")
+    dossier = client.get(f"{base}/concepts/{concept['id']}/dossier").json()
+    assert set(dossier["key_sentences"]) == {
+        "Retrieval Augmented Generation (RAG) uses Harbor.", "RAG improves retrieval quality.",
+    }
+    assert {excerpt["page_number"] for excerpt in dossier["excerpts"]} == {2, 3}
+    for excerpt in dossier["excerpts"]:
+        passage = client.get(f"{base}/documents/{excerpt['document_id']}/passages/{excerpt['passage_id']}").json()
+        assert passage["text"][excerpt["passage_start"]:excerpt["passage_end"]] == excerpt["quote"]

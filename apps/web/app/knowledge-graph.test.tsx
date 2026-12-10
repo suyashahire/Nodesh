@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import { KnowledgeGraphView } from "./knowledge-graph";
+import { RelationshipSource } from "./relationship-source";
 import type { KnowledgeGraph } from "../lib/graph";
 import type { WorkspaceConcept } from "../lib/concepts";
 
@@ -122,6 +123,35 @@ describe("KnowledgeGraphView Editorial Workspace", () => {
     expect(inspector?.textContent).toContain("Connected Concepts");
   });
 
+  it("moves from the graph to a shared citation by keyboard and restores graph focus", async () => {
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<KnowledgeGraphView graph={mockGraph} sharedCitations={[{
+        relationship_id: "e1", filename: "Notes.pdf", quote: "Neural networks use gradient descent.", locator: "page 4",
+      }]} />));
+      const canvas = container.querySelector<SVGSVGElement>(".graph-canvas")!;
+      canvas.focus();
+      const press = (key: string) => act(async () => document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+      ));
+      await press("ArrowRight");
+      expect(document.activeElement?.classList.contains("graph-node")).toBe(true);
+      await press("End");
+      await press("ArrowLeft");
+      const edge = document.activeElement;
+      expect(edge?.getAttribute("aria-label")).toBe("Neural Networks uses Gradient Descent");
+      await press("Enter");
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Close inspector");
+      expect(container.querySelector(".context-inspector")?.textContent).toContain("Notes.pdf, page 4");
+      expect(container.querySelector(".context-inspector")?.textContent).not.toContain("Edit relationship");
+      await press("Escape");
+      expect(container.querySelector(".context-inspector")).toBeNull();
+      expect(document.activeElement).toBe(edge);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it("opens the contextual right inspector when an edge is clicked", async () => {
     const root = createRoot(container);
     await act(async () => {
@@ -165,6 +195,174 @@ describe("KnowledgeGraphView Editorial Workspace", () => {
     await act(async () => second.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     expect(container.querySelector(".spo-subject")?.textContent).toContain("Gradient Descent");
     await act(async () => root.unmount());
+  });
+
+  it("expands a topic into browsable concepts and searches their aliases", async () => {
+    const root = createRoot(container);
+    const concepts = mockConcepts.map((concept) =>
+      concept.id === "c2" ? { ...concept, aliases: ["gradient step"] } : concept,
+    );
+    await act(async () => root.render(<KnowledgeGraphView graph={mockGraph} concepts={concepts} />));
+    const topic = container.querySelector<HTMLButtonElement>(".topic-pill[aria-expanded]");
+    expect(topic?.textContent).toContain("Neural Networks");
+    await act(async () => topic?.click());
+    const concept = Array.from(container.querySelectorAll<HTMLButtonElement>(".topic-concepts button"))
+      .find((button) => button.textContent === "Gradient Descent");
+    expect(concept).toBeDefined();
+    await act(async () => concept?.click());
+    expect(container.querySelector(".inspector-title")?.textContent).toBe("Gradient Descent");
+    expect(container.textContent).toContain("Also appears as gradient step");
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')?.click());
+    expect(container.querySelector(".inspector-title")).toBeNull();
+
+    const search = container.querySelector<HTMLInputElement>(".toolbar-search-input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(search, "gradient step");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(container.querySelector(".inspector-title")?.textContent).toBe("Gradient Descent");
+    await act(async () => root.unmount());
+  });
+
+  it("shows page citations for concept excerpts", async () => {
+    const fetch = vi.spyOn(window, "fetch").mockImplementation(async (url) => {
+      if (!String(url).endsWith("/dossier")) return Response.json([]);
+      return Response.json({
+        summary: "Neural Networks learn representations.",
+        source_documents: ["guide.pdf"],
+        excerpts: [{
+          document_id: "guide", original_filename: "guide.pdf", quote: "Neural Networks learn representations.",
+          passage_id: "p2", page_number: 2, passage_start: 10, passage_end: 48,
+        }],
+      });
+    });
+    const root = createRoot(container);
+    await act(async () => root.render(
+      <KnowledgeGraphView graph={mockGraph} apiBaseUrl="http://localhost:8000" workspaceId="workspace" />,
+    ));
+    const node = container.querySelector<SVGGElement>(".graph-node")!;
+    await act(async () => node.dispatchEvent(new MouseEvent("pointerup", { bubbles: true })));
+    expect(container.querySelector(".doc-source-tag")?.textContent).toBe("guide.pdf · Page 2");
+    expect(container.querySelector(".source-passage-actions a")?.getAttribute("href")).toContain("/guide/source#page=2");
+    await act(async () => root.unmount());
+    fetch.mockRestore();
+  });
+
+  it("opens cited PDF text and highlights the exact passage using code-point offsets", async () => {
+    const page = "Intro 🌿\nNeural Networks uses Gradient Descent.\nNext line.";
+    const quote = "Neural Networks uses Gradient Descent.";
+    const start = Array.from("Intro 🌿\n").length;
+    const fetch = vi.spyOn(window, "fetch").mockImplementation(async (url) => {
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/evidence")) {
+        return Response.json([{
+          document_id: "doc", original_filename: "guide.pdf", source_occurrences: 1, target_occurrences: 1,
+          snippet: quote, passage_id: "source-passage", page_number: 64,
+          passage_start: start, passage_end: start + quote.length,
+        }]);
+      }
+      if (path.endsWith("/passages/source-passage")) {
+        return Response.json({ id: "source-passage", document_id: "doc", page_number: 64, text: page });
+      }
+      return Response.json([]);
+    });
+    const root = createRoot(container);
+    await act(async () => root.render(
+      <KnowledgeGraphView graph={mockGraph} apiBaseUrl="http://localhost:8000" workspaceId="workspace" />,
+    ));
+    await act(async () => container.querySelector(".graph-edge")?.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect(container.querySelector(".doc-source-tag")?.textContent).toContain("guide.pdf · Page 64");
+    expect(container.querySelector(".source-passage-actions a")?.getAttribute("href"))
+      .toBe("http://localhost:8000/api/v1/workspaces/workspace/documents/doc/source#page=64");
+    await act(async () => container.querySelector<HTMLButtonElement>(".source-passage-actions button")?.click());
+    expect(container.querySelector(".source-passage mark")?.textContent).toBe(quote);
+    expect(container.querySelector(".source-passage")?.textContent).toBe(page);
+    await act(async () => root.unmount());
+    fetch.mockRestore();
+  });
+
+  it("copies the filename, original page number, and excerpt from the inspector", async () => {
+    const quote = "Neural Networks uses Gradient Descent.";
+    const fetch = vi.spyOn(window, "fetch").mockImplementation(async (url) => {
+      if (!String(url).endsWith("/evidence")) return Response.json([]);
+      return Response.json([{
+        document_id: "doc", original_filename: "guide.pdf", source_occurrences: 1, target_occurrences: 1,
+        snippet: quote, passage_id: "p64", page_number: 64,
+      }]);
+    });
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("Clipboard denied")).mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(
+        <KnowledgeGraphView graph={mockGraph} apiBaseUrl="http://localhost:8000" workspaceId="workspace" />,
+      ));
+      await act(async () => container.querySelector(".graph-edge")?.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+      const copy = Array.from(container.querySelectorAll<HTMLButtonElement>(".source-passage-actions button"))
+        .find((button) => button.textContent === "Copy citation");
+      expect(copy).toBeDefined();
+      await act(async () => copy!.click());
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("Could not copy the citation.");
+      await act(async () => copy!.click());
+      expect(writeText).toHaveBeenLastCalledWith(`guide.pdf, p. 64\n“${quote}”`);
+      expect(container.textContent).toContain("Citation copied.");
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      await act(async () => root.unmount());
+      fetch.mockRestore();
+    }
+  });
+
+  it("loads the OCR preview as a CORS image and keeps its evidence region", async () => {
+    const location = { kind: "image" as const, method: "ocr" as const, regions: [
+      { start: 0, end: 4, bounds: [0.1, 0.2, 0.3, 0.4] as [number, number, number, number] },
+    ] };
+    const fetch = vi.spyOn(window, "fetch").mockResolvedValue(
+      Response.json({ id: "passage", document_id: "image", page_number: null, text: "Note", location }),
+    );
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<RelationshipSource apiBaseUrl="https://api.example.test" workspaceId="workspace"
+        evidence={{ document_id: "image", original_filename: "notes.png", passage_id: "passage",
+          page_number: null, passage_start: 0, passage_end: 4, location }} quote="Note" />));
+      await act(async () => container.querySelector<HTMLButtonElement>(".source-passage-actions button")?.click());
+      const image = container.querySelector<HTMLImageElement>(".source-image-preview img");
+      expect(image?.crossOrigin).toBe("anonymous");
+      expect(image?.src).toBe("https://api.example.test/api/v1/workspaces/workspace/documents/image/source");
+      expect(container.querySelector(".source-image-region")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      fetch.mockRestore();
+    }
+  });
+
+  it("shows the original CSV record and highlights only the cited columns", async () => {
+    const quote = "Falcon uses Harbor.";
+    const location = {
+      kind: "csv_row" as const, row: 2,
+      columns: [
+        { column: 1, header: "Source", text: "Falcon" }, { column: 2, header: "Predicate", text: "uses" },
+        { column: 3, header: "Target", text: "Harbor" }, { column: 4, header: "Note", text: "Line one\nLine two" },
+      ],
+      spans: [{ start: 0, end: quote.length, columns: [1, 2, 3] }],
+    };
+    const fetch = vi.spyOn(window, "fetch").mockResolvedValue(Response.json({ id: "row", text: quote, location }));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<RelationshipSource apiBaseUrl="http://localhost:8000" workspaceId="workspace"
+        quote={quote} evidence={{ document_id: "doc", original_filename: "rows.csv", passage_id: "row", location,
+          passage_start: 0, passage_end: quote.length }} />));
+      await act(async () => container.querySelector<HTMLButtonElement>("button")!.click());
+      expect(container.querySelector("table")?.getAttribute("aria-label")).toBe("Original CSV row 2");
+      expect(container.querySelectorAll(".source-cell-highlight")).toHaveLength(3);
+      expect(container.querySelector("tr:last-child td")?.textContent).toBe("Line one\nLine two");
+    } finally {
+      await act(async () => root.unmount());
+      fetch.mockRestore();
+    }
   });
 
   it("toggles the radar minimap visibility", async () => {

@@ -27,10 +27,13 @@ def test_upload_extract_and_read_text_document(client: TestClient, tmp_path: Pat
     listed = client.get(f"/api/v1/workspaces/{workspace_id}/documents")
     assert listed.status_code == 200
     assert [item["id"] for item in listed.json()] == [document["id"]]
+    assert document["created_at"].endswith("Z")
+    assert listed.json()[0]["created_at"] == document["created_at"]
 
     detail = client.get(f"/api/v1/workspaces/{workspace_id}/documents/{document['id']}")
     assert detail.status_code == 200
     assert detail.json()["extracted_text"] == "Nodesh connects related ideas."
+    assert detail.json()["created_at"] == document["created_at"]
 
 
 def test_rejects_unsupported_document_format(client: TestClient) -> None:
@@ -42,7 +45,7 @@ def test_rejects_unsupported_document_format(client: TestClient) -> None:
     )
 
     assert response.status_code == 415
-    assert response.json() == {"detail": "Supported formats are PDF, DOCX, TXT, Markdown, and CSV"}
+    assert response.json() == {"detail": "Supported formats are PDF, DOCX, TXT, Markdown, CSV, PNG, and JPEG"}
 
 
 def test_uploads_and_extracts_csv_document(client: TestClient) -> None:

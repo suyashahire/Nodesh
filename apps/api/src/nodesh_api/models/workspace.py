@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime
+from sqlalchemy import BigInteger, DateTime, Integer
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
@@ -26,3 +26,6 @@ class Workspace(Base):
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     lease_id: Mapped[UUID | None] = mapped_column(Uuid)
+    input_revision: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    graph_revision: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    concept_limit: Mapped[int] = mapped_column(Integer, default=20, server_default="20")

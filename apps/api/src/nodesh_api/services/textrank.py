@@ -7,10 +7,13 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from nodesh_api.config import get_settings
 from nodesh_api.models.concept import Concept, DocumentConcept
 from nodesh_api.models.document import Document
-from nodesh_api.schemas.concept import ConceptDossier
-from nodesh_api.services.concept_extraction import STOP_WORDS
+from nodesh_api.schemas.concept import ConceptDossier, ConceptExcerpt
+from nodesh_api.services.concept_extraction import STOP_WORDS, WORD_PATTERN, normalize_word, unwrap_soft_newlines
+from nodesh_api.services.documents import find_excerpt_offsets, passages_by_document
+from nodesh_api.services.senses import load_sense_scope
 
 
 def _is_header_noise(sentence: str) -> bool:
@@ -24,12 +27,12 @@ def _is_header_noise(sentence: str) -> bool:
 
 def _split_into_sentences(text: str) -> list[str]:
     """Split text into clean sentences using standard punctuation boundaries."""
-    raw_sentences = re.split(r"(?<=[.!?])\s+", text)
+    raw_sentences = re.split(r"(?<=[.!?])\s+|\n\n", unwrap_soft_newlines(text))
     cleaned: list[str] = []
     for s in raw_sentences:
         s_clean = s.strip()
-        # Require sentence to have at least 4 words, contain alphanumeric characters, and not be a citation/URL header
-        if len(s_clean.split()) >= 4 and any(c.isalnum() for c in s_clean) and not _is_header_noise(s_clean):
+        # Require sentence to have at least 3 words, contain alphanumeric characters, and not be a citation/URL header
+        if len(s_clean.split()) >= 3 and any(c.isalnum() for c in s_clean) and not _is_header_noise(s_clean):
             cleaned.append(s_clean)
     return cleaned
 
@@ -63,7 +66,7 @@ def run_textrank(
     priority_terms: list[str] | None = None,
 ) -> list[str]:
     """Compute TextRank scores over sentence graph with strict sentence ceiling to prevent O(S^2) DoS."""
-    max_sentences = 250
+    max_sentences = min(250, max(2, get_settings().max_textrank_sentences))
     if len(sentences) > max_sentences:
         priority_kw = [t.lower() for t in (priority_terms or []) if len(t) >= 3]
         if priority_kw:
@@ -130,60 +133,74 @@ def build_concept_dossier(
 ) -> ConceptDossier:
     """Generate a 2-sentence extractive dossier summary for a concept using classical TextRank."""
     concept = session.scalar(
-        select(Concept).where(Concept.id == concept_id, Concept.workspace_id == workspace_id)
+        select(Concept).where(Concept.id == concept_id, Concept.workspace_id == workspace_id,
+                              Concept.document_count > 0, Concept.hidden.is_(False))
     )
     if concept is None:
         raise ValueError(f"Concept {concept_id} not found in workspace {workspace_id}")
 
-    # Fetch documents linked to this concept
-    doc_concepts = list(
-        session.scalars(
-            select(DocumentConcept).where(DocumentConcept.concept_id == concept_id)
-        )
-    )
-    doc_ids = [dc.document_id for dc in doc_concepts]
+    documents = session.execute(
+        select(Document, DocumentConcept.aliases)
+        .join(DocumentConcept, DocumentConcept.document_id == Document.id)
+        .where(Document.workspace_id == workspace_id, DocumentConcept.concept_id == concept_id)
+        .order_by(Document.original_filename, Document.id)
+    ).all()
+    source_filenames = sorted({doc.original_filename for doc, _ in documents})
+    passages = passages_by_document(session, workspace_id, [doc.id for doc, _ in documents])
+    senses = load_sense_scope(session, workspace_id)
 
-    documents = (
-        list(session.scalars(select(Document).where(Document.id.in_(doc_ids))))
-        if doc_ids
-        else []
-    )
+    # Use only sentences that mention the full concept or an observed alias.
+    candidates: dict[str, ConceptExcerpt] = {}
+    limit_per_document = min(24, max(2, get_settings().max_textrank_sentences))
+    for doc, aliases in documents:
+        forms = {
+            tuple(normalize_word(word) for word in WORD_PATTERN.findall(name))
+            for name in (concept.normalized_name, *aliases)
+        } - {()}
+        widths = {len(form) for form in forms}
+        sources = [(p, p.text) for p in passages.get(doc.id, ())] or [(None, doc.extracted_text)]
+        collected = 0
+        for passage, text in sources:
+            if not senses.allows(concept_id, passage.id if passage else None):
+                continue
+            for sentence in _split_into_sentences(text):
+                words = [normalize_word(word) for word in WORD_PATTERN.findall(sentence)]
+                if not any(
+                    tuple(words[i : i + width]) in forms
+                    for width in widths for i in range(len(words) - width + 1)
+                ):
+                    continue
 
-    source_filenames = sorted({doc.original_filename for doc in documents})
-
-    # Collect candidate sentences mentioning the concept from extracted text
-    concept_terms = [t for t in re.split(r"\s+", concept.name) if len(t) >= 3]
-    concept_lower = concept.name.lower()
-
-    direct_sentences: list[str] = []
-    fallback_sentences: list[str] = []
-
-    for doc in documents:
-        if not doc.extracted_text:
-            continue
-        doc_sentences = _split_into_sentences(doc.extracted_text)
-        for s in doc_sentences:
-            s_lower = s.lower()
-            if concept_lower in s_lower:
-                direct_sentences.append(s)
-            elif any(t.lower() in s_lower for t in concept_terms):
-                fallback_sentences.append(s)
-
-    candidates = (
-        direct_sentences
-        if len(direct_sentences) >= 2
-        else (direct_sentences + fallback_sentences)
-    )
+                quote = " ".join(sentence.split())
+                excerpt = quote if len(quote) <= 260 else quote[:257] + "..."
+                if excerpt in candidates:
+                    continue
+                start, end = find_excerpt_offsets(text, quote) if passage else (None, None)
+                candidates[excerpt] = ConceptExcerpt(
+                    document_id=doc.id,
+                    original_filename=doc.original_filename,
+                    quote=excerpt,
+                    passage_id=passage.id if passage else None,
+                    page_number=passage.page_number if passage else None,
+                    passage_start=start,
+                    passage_end=end,
+                    location=passage.location if passage else None,
+                )
+                collected += 1
+                if collected >= limit_per_document:
+                    break
+            if collected >= limit_per_document:
+                break
 
     if not candidates:
         summary_text = (
-            f"{concept.name} is referenced across {concept.document_count} document"
+            f"{concept.label} is referenced across {concept.document_count} document"
             f"{'s' if concept.document_count != 1 else ''} with a total of "
             f"{concept.total_occurrences} occurrence{'s' if concept.total_occurrences != 1 else ''}."
         )
         return ConceptDossier(
             concept_id=concept.id,
-            concept_name=concept.name,
+            concept_name=concept.label,
             summary=summary_text,
             key_sentences=[summary_text],
             source_documents=source_filenames,
@@ -191,17 +208,18 @@ def build_concept_dossier(
 
     # Run TextRank to distill top 2 most representative sentences
     key_sentences = run_textrank(
-        candidates,
+        list(candidates),
         top_k=2,
-        priority_terms=concept_terms,
+        priority_terms=[concept.name],
     )
 
     summary = " ".join(key_sentences)
 
     return ConceptDossier(
         concept_id=concept.id,
-        concept_name=concept.name,
+        concept_name=concept.label,
         summary=summary,
         key_sentences=key_sentences,
         source_documents=source_filenames,
+        excerpts=[candidates[sentence] for sentence in key_sentences],
     )

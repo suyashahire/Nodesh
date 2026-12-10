@@ -5,8 +5,12 @@ Nodesh currently uses anonymous, browser-held workspace IDs. It does not impleme
 ## What is stored
 
 - Source documents are stored in the configured `UPLOADS_DIR` under a server-generated workspace directory.
-- SQLite or PostgreSQL stores workspace metadata, extracted text, concepts, relationships, and relationship evidence.
-- The browser stores the anonymous workspace ID and a graph snapshot containing document metadata, concept labels and scores, graph edges, and available comparison results. The cache excludes original files, full extracted text, and evidence snippets.
+- SQLite or PostgreSQL stores workspace metadata, extracted text, the passage search index, concepts, approved aliases, relationships, and relationship evidence. The search index expires with the source documents. Approved aliases belong to the workspace and persist across document re-analysis and removal.
+- Background job records expire with the workspace. Cached analysis statistics and observations expire with their source documents.
+- Graph edits and undo history expire with the workspace. Split assignments store offsets into source passages and expire when their source passages are deleted.
+- Downloaded workspace archives contain extracted text, source locations, and graph edits. The local copy stays available after the server removes the workspace.
+- A read-only link provides an immutable copy of the visible graph and the excerpts chosen in the share preview. It grants access to those excerpts and graph details to anyone with the link while the workspace and link are active. Links are revocable and expire after at most 30 minutes. The server removes expired snapshots.
+- The browser stores the anonymous workspace ID and a graph snapshot containing document metadata, concept labels and scores, graph edges, and the concept overlap summary. Cited comparisons, question results, and passage search responses use `no-store` and stay outside the browser snapshot.
 - New workspaces use tab session storage. Workspaces created before automatic expiry keep their local storage cache and manual deletion behavior.
 
 ## Deletion

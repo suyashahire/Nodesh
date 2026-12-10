@@ -1,0 +1,92 @@
+name: Verify Nodesh
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: nodesh_ci
+          POSTGRES_USER: nodesh_ci
+          POSTGRES_PASSWORD: ci-only@pass%word
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nodesh_ci -d nodesh_ci"
+          --health-interval 5s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: apps/api/constraints.txt
+      - run: pip install --constraint apps/api/constraints.txt -e './apps/api[dev]'
+      - run: python -m pytest apps/api/tests -q
+        env:
+          DATABASE_URL: sqlite://
+      - run: python -m pytest apps/api/tests/test_production_regressions.py -k postgres_populated -q
+        env:
+          DATABASE_URL: postgresql+psycopg://nodesh_ci:ci-only%40pass%25word@localhost:5432/nodesh_ci
+          UPLOADS_DIR: ${{ runner.temp }}/nodesh-uploads
+          NODESH_TEST_POSTGRES: "1"
+      - run: python -m benchmarks.run
+        working-directory: apps/api
+      - run: pipx run pip-audit --strict -r apps/api/constraints.txt
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:web
+      - run: npm --workspace @nodesh/web exec tsc -- --noEmit
+      - run: npm run test:web
+      - run: npm run build:web
+      - run: npm audit --omit=dev --audit-level=high
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: docker build --pull -f apps/api/Dockerfile -t nodesh-api:ci .
+      - run: docker build --pull -f apps/web/Dockerfile --build-arg NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000 -t nodesh-web:ci .
+      - name: Start release images
+        run: |
+          docker run -d --rm --name nodesh-api -p 8000:8000 \
+            -e DATABASE_URL=sqlite:////tmp/nodesh-ci.db -e WEB_ORIGIN=http://127.0.0.1:3000 \
+            -e REQUIRE_OCR=1 nodesh-api:ci
+          docker run -d --rm --name nodesh-web -p 3000:3000 nodesh-web:ci
+          curl --fail --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:8000/readyz
+          curl --fail --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:3000/ -o /dev/null
+      - run: pip install playwright pillow
+      - run: playwright install --with-deps chromium webkit
+      - run: python apps/api/tests/browser_smoke.py
+      - name: Scan release images
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: nodesh-api:ci
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+      - name: Scan web image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: nodesh-web:ci
+          severity: CRITICAL,HIGH
+          exit-code: "1"

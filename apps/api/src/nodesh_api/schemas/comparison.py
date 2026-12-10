@@ -1,8 +1,11 @@
 """Multi-document comparison API schemas."""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel
+
+from nodesh_api.schemas.concept import ConceptExcerpt
 
 
 class SharedConceptOverview(BaseModel):
@@ -38,3 +41,24 @@ class WorkspaceDocumentComparison(BaseModel):
     documents: list[DocumentConceptOverview]
     shared_concepts: list[SharedConceptOverview]
     pairwise_overlap: list[DocumentPairOverlap]
+
+
+ComparisonKind = Literal["agreement", "difference", "qualification", "related"]
+
+
+class EvidencePair(BaseModel):
+    kind: ComparisonKind
+    reason: str
+    left: ConceptExcerpt
+    right: ConceptExcerpt
+
+
+class DocumentEvidence(BaseModel):
+    document_id: UUID
+    filename: str
+    passages: list[ConceptExcerpt]
+
+
+class EvidenceComparison(BaseModel):
+    pairs: list[EvidencePair]
+    documents: list[DocumentEvidence]

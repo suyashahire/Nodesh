@@ -1,24 +1,45 @@
 """Evidence-backed extraction of resolved concept relationships with Subject-Predicate-Object (SPO) inference."""
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import combinations, pairwise
 import math
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, joinedload
 
 from nodesh_api.models.concept import Concept, DocumentConcept
-from nodesh_api.models.document import Document
-from nodesh_api.models.relationship import ConceptRelationship, RelationshipEvidence
+from nodesh_api.models.document import Document, DocumentPassage
+from nodesh_api.models.relationship import ConceptRelationship, RelationshipEvidence, visible_relationship
 from nodesh_api.services.concept_extraction import (
     WORD_PATTERN,
     extract_context_blocks,
     normalize_word,
+    unwrap_soft_newlines,
 )
+from nodesh_api.services.documents import AnalysisSource, find_excerpt_offsets, load_analysis_sources
+from nodesh_api.services.relationship_aggregates import refresh_relationship_aggregates
+from nodesh_api.services.senses import SenseScope, load_sense_scope
 
 RelationshipKey = tuple[UUID, UUID, str]
+UNASSERTED_PREDICATE = re.compile(
+    r"\b(?:not\b(?!\s+only\b)|never\b|no longer\b|may\b|might\b|could\b|would\b|should\b|can\b)|n['’]t\b",
+    re.I,
+)
+CONDITIONAL_CLAUSE = re.compile(r"^\s*(?:if|unless|assuming|suppose|provided that)\b", re.I)
+CLAUSE_START = re.compile(r"(?:^\s*|[;:]\s*|\b(?:and|but)\s+)(?:(?:the|a|an)\s+)?$", re.I)
+OBJECT_END = re.compile(r"^\s*(?:$|[.,;:!?]|(?:and|but|for|in|on|at|with|during|before|after|to|as|by)\b)", re.I)
+OBJECT_ARTICLE = re.compile(r"\s+\b(?:the|a|an)$", re.I)
+PASSIVE_AUXILIARY = re.compile(r"^(?:is|are|was|were)\s+", re.I)
+DEGREE_PREFIX = re.compile(r"^\s*(?:bachelor|master|doctor|degree|diploma|certificate)\s+(?:of|in)\s+$", re.I)
+
+
+@dataclass(frozen=True)
+class EvidenceMatch:
+    quote: str
+    passage: DocumentPassage | None
 
 
 SEMANTIC_PREDICATE_RULES = [
@@ -47,7 +68,7 @@ SEMANTIC_PREDICATE_RULES = [
     # Usage & Integration
     (
         re.compile(
-            r"\b(?:uses|using|utiliz(?:es?|ed|ing)|leverag(?:es?|ed|ing)|relies\s+on|depends\s+on)\b",
+            r"\b(?:uses|used|using|utiliz(?:es?|ed|ing)|leverag(?:es?|ed|ing)|relies\s+on|depends\s+on)\b",
             re.I,
         ),
         "uses",
@@ -55,7 +76,7 @@ SEMANTIC_PREDICATE_RULES = [
     ),
     (
         re.compile(
-            r"\b(?:integrat(?:es?|ed|ing)|connect(?:s|ed|ing)?|interfaces?\s+with|interoperates?\s+with)\b",
+            r"\b(?:(?:integrat(?:es?|ed|ing)|connect(?:s|ed|ing)?)(?:\s+(?:with|to))?|interfaces?\s+with|interoperates?\s+with)\b",
             re.I,
         ),
         "integrates_with",
@@ -191,6 +212,33 @@ def infer_predicate_between(interval_text: str, sentence_text: str = "") -> tupl
     return "co_occurs_with", "normal"
 
 
+def asserted_predicate(sentence: str, words: list[re.Match[str]], subject: tuple[int, int],
+                       object_: tuple[int, int]) -> tuple[str, str] | None:
+    """Recognize a direct assertion at a clause boundary with complete endpoints."""
+    left, left_end = subject
+    right, right_end = object_
+    if left_end >= right:
+        return None
+    prefix = sentence[:words[left].start()]
+    if not OBJECT_END.match(sentence[words[right_end - 1].end():]):
+        return None
+    between = sentence[words[left_end - 1].end():words[right].start()]
+    if UNASSERTED_PREDICATE.search(between):
+        return None
+    interval = OBJECT_ARTICLE.sub("", " ".join(between.split()))
+    if interval.casefold() == "at":
+        return ("affiliated_with", "normal") if DEGREE_PREFIX.fullmatch(prefix) else None
+    if not CLAUSE_START.search(prefix):
+        return None
+    for pattern, predicate, direction in SEMANTIC_PREDICATE_RULES:
+        phrase = PASSIVE_AUXILIARY.sub("", interval) if direction == "reverse" or predicate in {
+            "built_with", "runs_on", "part_of", "affiliated_with", "applied_to", "trained_for", "compared_to",
+        } else interval
+        if pattern.fullmatch(interval) or (phrase != interval and pattern.fullmatch(phrase)):
+            return predicate, direction
+    return None
+
+
 def calculate_pmi(
     total_blocks: int, count_a: int, count_b: int, count_ab: int
 ) -> tuple[float, float]:
@@ -225,38 +273,92 @@ def _find_concept_positions(tokens: list[str], concept_tokens: list[str]) -> lis
     return spans
 
 
+def _find_alias_positions(tokens: list[str], forms: list[list[str]]) -> list[tuple[int, int]]:
+    return sorted({position for form in forms for position in _find_concept_positions(tokens, form)})
+
+
+def explicit_relationships(
+    passages: list[DocumentPassage], tokenized_concepts: dict[UUID, list[list[str]]], senses: SenseScope | None,
+) -> tuple[dict[RelationshipKey, EvidenceMatch], set[UUID]]:
+    identities: dict[tuple[str, ...], set[UUID]] = defaultdict(set)
+    for concept_id, forms in tokenized_concepts.items():
+        for form in forms:
+            if form:
+                identities[tuple(form)].add(concept_id)
+
+    evidence = {}
+    structured = set()
+    for passage in passages:
+        triple = (passage.location or {}).get("triple")
+        if not triple:
+            continue
+        endpoints = [tuple(normalize_word(word) for word in WORD_PATTERN.findall(triple[key])) for key in ("source", "target")]
+        left, right = ({concept_id for concept_id in identities.get(form, set())
+                        if senses is None or senses.allows(concept_id, passage.id)} for form in endpoints)
+        if len(left) != 1 or len(right) != 1 or left == right:
+            continue
+        source, target = next(iter(left)), next(iter(right))
+        raw_predicate = triple["predicate"]
+        interval = passage.text.removeprefix(triple["source"]).removesuffix(triple["target"] + ".").strip()
+        predicate, direction = infer_predicate_between(interval)
+        if direction != "normal" or predicate == "co_occurs_with" or UNASSERTED_PREDICATE.search(interval):
+            predicate = re.sub(r"[^a-z0-9]+", "_", raw_predicate.lower()).strip("_")[:32] or "co_occurs_with"
+        if predicate in {"relates_to", "co_occurs_with"}:
+            predicate = "co_occurs_with"
+            source, target = sorted((source, target))
+        evidence.setdefault((source, target, predicate), EvidenceMatch(passage.text, passage))
+        structured.add(passage.id)
+    return evidence, structured
+
+
 def find_cooccurring_pairs(
     text: str,
     concepts_by_id: dict[UUID, str],
     max_word_distance: int = 35,
+    *,
+    passages: list[DocumentPassage] | None = None,
+    aliases_by_id: dict[UUID, list[str]] | None = None,
+    senses: SenseScope | None = None,
 ) -> tuple[
-    dict[RelationshipKey, str | None],
+    dict[RelationshipKey, EvidenceMatch],
     dict[UUID, int],
     dict[tuple[UUID, UUID], int],
     int,
 ]:
     """Extract evidence-backed concept relationships with Subject-Predicate-Object (SPO) inference."""
-    blocks = extract_context_blocks(text)
+    blocks = (
+        [
+            (block, passage)
+            for passage in passages
+            for block in extract_context_blocks(unwrap_soft_newlines(passage.text))
+        ]
+        if passages else [(block, None) for block in extract_context_blocks(text)]
+    )
     concept_blocks: dict[UUID, int] = Counter()
     undirected_pair_blocks: dict[tuple[UUID, UUID], int] = Counter()
 
     tokenized_concepts = {
-        cid: [normalize_word(w) for w in WORD_PATTERN.findall(norm_name)]
+        cid: [
+            [normalize_word(w) for w in WORD_PATTERN.findall(term)]
+            for term in (norm_name, *((aliases_by_id or {}).get(cid, ())))
+        ]
         for cid, norm_name in concepts_by_id.items()
     }
 
-    evidence: dict[RelationshipKey, str | None] = {}
-    sentence_cooccurrences: dict[tuple[UUID, UUID], str] = {}
-    block_cooccurrences: dict[tuple[UUID, UUID], str] = {}
+    evidence, structured = explicit_relationships(passages or [], tokenized_concepts, senses)
+    sentence_cooccurrences: dict[tuple[UUID, UUID], EvidenceMatch] = {}
+    block_cooccurrences: dict[tuple[UUID, UUID], EvidenceMatch] = {}
 
-    for block in blocks:
+    for block, passage in blocks:
         block_tokens = [normalize_word(w) for w in WORD_PATTERN.findall(block)]
         if not block_tokens:
             continue
 
         block_positions: dict[UUID, list[tuple[int, int]]] = {}
-        for cid, c_tokens in tokenized_concepts.items():
-            spans = _find_concept_positions(block_tokens, c_tokens)
+        for cid, forms in tokenized_concepts.items():
+            if senses is not None and not senses.allows(cid, passage.id if passage else None):
+                continue
+            spans = _find_alias_positions(block_tokens, forms)
             if spans:
                 block_positions[cid] = spans
                 concept_blocks[cid] += 1
@@ -270,19 +372,24 @@ def find_cooccurring_pairs(
             if min(abs(a[0] - b[0]) for a in spans_a for b in spans_b) <= max_word_distance:
                 pair = tuple(sorted((source, target)))
                 undirected_pair_blocks[pair] += 1
-                block_cooccurrences.setdefault(pair, _clean_snippet(block))
+                block_cooccurrences.setdefault(pair, EvidenceMatch(block, passage))
+
+        if passage is not None and passage.id in structured:
+            continue
 
         # Sentence-level SPO extraction within this block
         sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", block) if s.strip()]
         for sentence in sentences:
-            sent_raw_tokens = WORD_PATTERN.findall(sentence)
-            sent_norm_tokens = [normalize_word(w) for w in sent_raw_tokens]
+            words = list(WORD_PATTERN.finditer(sentence))
+            sent_norm_tokens = [normalize_word(word[0]) for word in words]
             if not sent_norm_tokens:
                 continue
+            conditional = CONDITIONAL_CLAUSE.search(sentence) is not None
 
             sent_positions: dict[UUID, list[tuple[int, int]]] = {}
-            for cid, c_tokens in tokenized_concepts.items():
-                spans = _find_concept_positions(sent_norm_tokens, c_tokens)
+            for cid in block_positions:
+                forms = tokenized_concepts[cid]
+                spans = _find_alias_positions(sent_norm_tokens, forms)
                 if spans:
                     sent_positions[cid] = spans
 
@@ -291,39 +398,52 @@ def find_cooccurring_pairs(
                     [(start, end, cid_a) for start, end in sent_positions[cid_a]]
                     + [(start, end, cid_b) for start, end in sent_positions[cid_b]]
                 )
-                snippet = _clean_snippet(sentence)
-                for (_, end, first), (start, _, second) in pairwise(mentions):
+                match = EvidenceMatch(sentence, passage)
+                for (left, end, first), (start, right_end, second) in pairwise(mentions):
                     if first == second or abs(start - end) > 25:
                         continue
                     pair = tuple(sorted((first, second)))
-                    sentence_cooccurrences.setdefault(pair, snippet)
-                    if end > start:
-                        continue
-                    predicate, direction = infer_predicate_between(" ".join(sent_raw_tokens[end:start]))
-                    if predicate != "co_occurs_with":
+                    sentence_cooccurrences.setdefault(pair, match)
+                    if not conditional and (assertion := asserted_predicate(sentence, words, (left, end), (start, right_end))):
+                        predicate, direction = assertion
                         source, target = (first, second) if direction == "normal" else (second, first)
-                        evidence.setdefault((source, target, predicate), snippet)
+                        evidence.setdefault((source, target, predicate), match)
 
     typed_pairs = {tuple(sorted((source, target))) for source, target, _ in evidence}
-    for (source, target), snippet in (block_cooccurrences | sentence_cooccurrences).items():
+    for (source, target), match in (block_cooccurrences | sentence_cooccurrences).items():
         if (source, target) not in typed_pairs:
-            evidence[(source, target, "co_occurs_with")] = snippet
+            evidence[(source, target, "co_occurs_with")] = match
 
     return evidence, concept_blocks, undirected_pair_blocks, len(blocks)
 
 
-def _clean_snippet(text: str) -> str:
+def clean_snippet(text: str) -> str:
     clean = " ".join(text.split())
     return clean if len(clean) <= 260 else clean[:257] + "..."
 
 
+def resolve_evidence_quote(relationship: ConceptRelationship, item: RelationshipEvidence, document: Document) -> str:
+    """Recover excerpts for older evidence records without a saved quote."""
+    if item.snippet is not None:
+        return item.snippet
+    source, target = relationship.source_concept, relationship.target_concept
+    predicate = relationship.relationship_type
+    if predicate == "co_occurs_with":
+        return extract_relationship_snippet(document.extracted_text, source.name, target.name)
+    matches, *_ = find_cooccurring_pairs(
+        document.extracted_text, {source.id: source.normalized_name, target.id: target.normalized_name},
+    )
+    match = matches.get((source.id, target.id, predicate))
+    return clean_snippet(match.quote) if match else ""
+
+
 def list_workspace_relationships(
-    session: Session, workspace_id: UUID
+    session: Session, workspace_id: UUID, *, include_edited_out: bool = False,
 ) -> list[ConceptRelationship]:
     return list(
         session.scalars(
             select(ConceptRelationship)
-            .where(ConceptRelationship.workspace_id == workspace_id)
+            .where(ConceptRelationship.workspace_id == workspace_id, *(() if include_edited_out else (visible_relationship(),)))
             .execution_options(populate_existing=True)
             .options(
                 joinedload(ConceptRelationship.source_concept),
@@ -339,98 +459,94 @@ def list_workspace_relationships(
     )
 
 
-def extract_workspace_relationships(
-    session: Session, workspace_id: UUID
-) -> tuple[int, list[ConceptRelationship]]:
-    documents = list(
-        session.scalars(select(Document).where(Document.workspace_id == workspace_id))
-    )
-    if not documents:
-        session.execute(
-            delete(ConceptRelationship).where(ConceptRelationship.workspace_id == workspace_id)
-        )
-        return 0, []
+@dataclass(frozen=True)
+class DocumentObservations:
+    evidence: dict[RelationshipKey, RelationshipEvidence]
+    concept_blocks: dict[UUID, int]
+    pair_blocks: dict[tuple[UUID, UUID], int]
+    block_count: int
 
-    existing_relationships = list_workspace_relationships(session, workspace_id)
-    relationships_by_key = {
-        (rel.source_concept_id, rel.target_concept_id, rel.relationship_type): rel
-        for rel in existing_relationships
-    }
-    relationship_ids = [relationship.id for relationship in existing_relationships]
-    if relationship_ids:
-        session.execute(
-            delete(RelationshipEvidence).where(
-                RelationshipEvidence.relationship_id.in_(relationship_ids)
+    def to_cache(self) -> dict:
+        return {
+            "evidence": [
+                [str(source), str(target), predicate, item.source_occurrences, item.target_occurrences, item.snippet,
+                 str(item.passage_id) if item.passage_id is not None else None, item.passage_start, item.passage_end]
+                for (source, target, predicate), item in self.evidence.items()
+            ],
+            "concept_blocks": {str(concept): count for concept, count in self.concept_blocks.items()},
+            "pair_blocks": [[str(source), str(target), count] for (source, target), count in self.pair_blocks.items()],
+            "block_count": self.block_count,
+        }
+
+    @classmethod
+    def from_cache(cls, document_id: UUID, payload: dict) -> "DocumentObservations":
+        evidence = {}
+        for source, target, predicate, source_count, target_count, snippet, passage, start, end in payload["evidence"]:
+            evidence[(UUID(source), UUID(target), predicate)] = RelationshipEvidence(
+                document_id=document_id, source_occurrences=source_count, target_occurrences=target_count,
+                snippet=snippet, passage_id=UUID(passage) if passage else None, passage_start=start, passage_end=end,
             )
-        )
-        session.flush()
+        return cls(evidence, {UUID(concept): count for concept, count in payload["concept_blocks"].items()},
+                   {(UUID(source), UUID(target)): count for source, target, count in payload["pair_blocks"]},
+                   payload["block_count"])
 
-    total_workspace_blocks = 0
-    workspace_concept_blocks: Counter[UUID] = Counter()
-    workspace_pair_blocks: dict[tuple[UUID, UUID], int] = Counter()
+
+def observe_document_relationships(
+    source: AnalysisSource, links: list[DocumentConcept], names: dict[UUID, str], senses: SenseScope | None = None,
+) -> DocumentObservations:
+    link_counts = {link.concept_id: link.occurrence_count for link in links}
+    if not links:
+        return DocumentObservations({}, {}, {}, 0)
+
+    if source.text.strip():
+        matches, concept_blocks, pair_blocks, block_count = find_cooccurring_pairs(
+            source.text, {link.concept_id: names[link.concept_id] for link in links}, max_word_distance=35,
+            passages=source.passages,
+            aliases_by_id={link.concept_id: link.aliases for link in links if link.aliases},
+            senses=senses,
+        )
+    else:
+        block_count = 1
+        concept_blocks = dict.fromkeys(link_counts, 1)
+        pair_blocks = dict.fromkeys(combinations(sorted(link_counts), 2), 1)
+        matches = {(left, right, "co_occurs_with"): EvidenceMatch("", None) for left, right in pair_blocks}
+
+    evidence_by_key = {}
+    for (left, right, predicate), match in matches.items():
+        passage_start, passage_end = (
+            find_excerpt_offsets(match.passage.text, match.quote) if match.passage else (None, None)
+        )
+        evidence_by_key[(left, right, predicate)] = RelationshipEvidence(
+            document_id=source.document.id, source_occurrences=link_counts[left], target_occurrences=link_counts[right],
+            snippet=clean_snippet(match.quote) if match.quote else None,
+            passage_id=match.passage.id if match.passage else None, passage_start=passage_start, passage_end=passage_end,
+        )
+    return DocumentObservations(evidence_by_key, concept_blocks, pair_blocks, block_count)
+
+
+@dataclass(frozen=True)
+class PlannedRelationship:
+    key: RelationshipKey
+    pmi: float
+    npmi: float
+    evidence: list[RelationshipEvidence]
+
+
+def plan_relationships(observations: list[DocumentObservations]) -> list[PlannedRelationship]:
+    total_blocks = max(sum(item.block_count for item in observations), 1)
+    concept_blocks: Counter[UUID] = Counter()
+    pair_blocks: Counter[tuple[UUID, UUID]] = Counter()
     evidence_by_key: dict[RelationshipKey, list[RelationshipEvidence]] = defaultdict(list)
+    for observation in observations:
+        concept_blocks.update(observation.concept_blocks)
+        pair_blocks.update(observation.pair_blocks)
+        for key, evidence in observation.evidence.items():
+            evidence_by_key[key].append(evidence)
 
-    for document in documents:
-        concept_links = list(
-            session.scalars(
-                select(DocumentConcept).where(DocumentConcept.document_id == document.id)
-            )
-        )
-        if not concept_links:
-            continue
-
-        concept_ids = [link.concept_id for link in concept_links]
-        concepts = list(
-            session.scalars(select(Concept).where(Concept.id.in_(concept_ids)))
-        )
-        concepts_by_id = {c.id: c.normalized_name for c in concepts}
-        link_counts = {link.concept_id: link.occurrence_count for link in concept_links}
-
-        if document.extracted_text and document.extracted_text.strip():
-            cooccurring, c_blocks, p_blocks, n_blocks = find_cooccurring_pairs(
-                document.extracted_text,
-                concepts_by_id,
-                max_word_distance=35,
-            )
-            total_workspace_blocks += n_blocks
-            for cid, count in c_blocks.items():
-                workspace_concept_blocks[cid] += count
-            for pair, count in p_blocks.items():
-                workspace_pair_blocks[pair] += count
-
-        else:
-            total_workspace_blocks += 1
-            workspace_concept_blocks.update(concept_ids)
-            cooccurring = {}
-            for source, target in combinations(sorted(concept_ids), 2):
-                workspace_pair_blocks[(source, target)] += 1
-                cooccurring[(source, target, "co_occurs_with")] = None
-
-        for (source, target, predicate), snippet in cooccurring.items():
-            evidence_by_key[(source, target, predicate)].append(
-                RelationshipEvidence(
-                    document_id=document.id,
-                    source_occurrences=link_counts[source],
-                    target_occurrences=link_counts[target],
-                    snippet=snippet,
-                )
-            )
-
-    total_blocks = max(total_workspace_blocks, 1)
-
-    # Compute PMI and NPMI metrics
-    pair_pmi: dict[tuple[UUID, UUID], tuple[float, float]] = {}
-    for pair in workspace_pair_blocks:
-        src, tgt = pair
-        pmi, npmi = calculate_pmi(
-            total_blocks,
-            workspace_concept_blocks[src],
-            workspace_concept_blocks[tgt],
-            workspace_pair_blocks[pair],
-        )
-        pair_pmi[pair] = (pmi, npmi)
-
-    # Bound the number of generic edges, while retaining every supporting document.
+    pair_pmi = {
+        (source, target): calculate_pmi(total_blocks, concept_blocks[source], concept_blocks[target], count)
+        for (source, target), count in pair_blocks.items()
+    }
     generic_node_degree: Counter[UUID] = Counter()
 
     def evidence_priority(key: RelationshipKey) -> tuple[bool, float, RelationshipKey]:
@@ -438,43 +554,76 @@ def extract_workspace_relationships(
         _, npmi = pair_pmi.get(tuple(sorted((source, target))), (0.0, 0.0))
         return predicate == "co_occurs_with", -npmi, key
 
+    plan = []
     for key in sorted(evidence_by_key, key=evidence_priority):
         source, target, predicate = key
         pmi, npmi = pair_pmi.get(tuple(sorted((source, target))), (0.0, 0.0))
-
-        relationship = relationships_by_key.get(key)
         if predicate == "co_occurs_with":
             if total_blocks >= 4 and npmi < 0.0:
                 continue
             if generic_node_degree[source] >= 8 or generic_node_degree[target] >= 8:
                 continue
             generic_node_degree.update((source, target))
-            if relationship is None:
-                # Existing workspaces can have a generic edge stored in reverse order.
-                relationship = relationships_by_key.get((target, source, predicate))
+        plan.append(PlannedRelationship(key, pmi, npmi, evidence_by_key[key]))
+    return plan
 
+
+def apply_relationship_plan(
+    session: Session, workspace_id: UUID, plan: list[PlannedRelationship],
+) -> list[ConceptRelationship]:
+    existing = list_workspace_relationships(session, workspace_id, include_edited_out=True)
+    relationships_by_key = {
+        (rel.source_concept_id, rel.target_concept_id, rel.relationship_type): rel for rel in existing
+    }
+    if existing:
+        session.execute(delete(RelationshipEvidence).where(
+            RelationshipEvidence.relationship_id.in_([rel.id for rel in existing])
+        ))
+    evidence_rows = []
+    for item in plan:
+        source, target, predicate = item.key
+        relationship = relationships_by_key.get(item.key)
+        if relationship is None and predicate == "co_occurs_with":
+            relationship = relationships_by_key.get((target, source, predicate))
         if relationship is None:
             relationship = ConceptRelationship(
-                workspace_id=workspace_id,
-                source_concept_id=source,
-                target_concept_id=target,
-                relationship_type=predicate,
+                id=uuid4(), workspace_id=workspace_id, source_concept_id=source,
+                target_concept_id=target, relationship_type=predicate,
             )
             session.add(relationship)
-
         relationship.source_concept_id = source
         relationship.target_concept_id = target
-        relationship.pmi = pmi
-        relationship.npmi = npmi
-        session.flush()
-        for item in evidence_by_key[key]:
-            item.relationship_id = relationship.id
-            session.add(item)
+        relationship.pmi = item.pmi
+        relationship.npmi = item.npmi
+        for evidence in item.evidence:
+            evidence.relationship_id = relationship.id
+            evidence_rows.append(evidence)
 
+    session.flush()
+    session.add_all(evidence_rows)
     session.flush()
     refresh_relationship_aggregates(session, workspace_id)
     session.flush()
-    return len(documents), list_workspace_relationships(session, workspace_id)
+    return list_workspace_relationships(session, workspace_id)
+
+
+def extract_workspace_relationships(
+    session: Session, workspace_id: UUID,
+) -> tuple[int, list[ConceptRelationship]]:
+    sources = load_analysis_sources(session, workspace_id)
+    senses = load_sense_scope(session, workspace_id)
+    links_by_doc = defaultdict(list)
+    names = {}
+    for link, normalized_name in session.execute(
+        select(DocumentConcept, Concept.normalized_name).join(Concept)
+        .where(Concept.workspace_id == workspace_id)
+    ):
+        links_by_doc[link.document_id].append(link)
+        names[link.concept_id] = normalized_name
+    plan = plan_relationships([
+        observe_document_relationships(source, links_by_doc[source.document.id], names, senses) for source in sources
+    ])
+    return len(sources), apply_relationship_plan(session, workspace_id, plan)
 
 
 def extract_relationship_snippet(text: str, source_name: str, target_name: str) -> str:
@@ -495,7 +644,7 @@ def extract_relationship_snippet(text: str, source_name: str, target_name: str) 
         for sentence in sentences:
             s_norm = [normalize_word(w) for w in WORD_PATTERN.findall(sentence)]
             if _find_concept_positions(s_norm, src_tokens) and _find_concept_positions(s_norm, tgt_tokens):
-                return _clean_snippet(sentence)
+                return clean_snippet(sentence)
 
     # 2. Fallback to block-level proximity
     for block in blocks:
@@ -505,7 +654,7 @@ def extract_relationship_snippet(text: str, source_name: str, target_name: str) 
         if src_pos and tgt_pos:
             min_dist = min(abs(s[0] - t[0]) for s in src_pos for t in tgt_pos)
             if min_dist <= 35:
-                return _clean_snippet(block)
+                return clean_snippet(block)
 
     return ""
 
@@ -514,7 +663,8 @@ def list_relationship_evidence(
     session: Session, workspace_id: UUID, relationship_id: UUID
 ) -> list[tuple[RelationshipEvidence, Document]] | None:
     relationship = session.get(ConceptRelationship, relationship_id)
-    if relationship is None or relationship.workspace_id != workspace_id:
+    if (relationship is None or relationship.workspace_id != workspace_id or relationship.dismissed
+            or relationship.document_count == 0 or relationship.source_concept.hidden or relationship.target_concept.hidden):
         return None
     return list(
         session.execute(
@@ -524,33 +674,3 @@ def list_relationship_evidence(
             .order_by(Document.original_filename)
         )
     )
-
-
-def refresh_relationship_aggregates(
-    session: Session,
-    workspace_id: UUID,
-) -> None:
-    relationships = list(
-        session.scalars(
-            select(ConceptRelationship).where(ConceptRelationship.workspace_id == workspace_id)
-        )
-    )
-    for relationship in relationships:
-        evidence = list(
-            session.scalars(
-                select(RelationshipEvidence).where(
-                    RelationshipEvidence.relationship_id == relationship.id
-                )
-            )
-        )
-        if not evidence:
-            session.delete(relationship)
-            continue
-        document_count = len(evidence)
-        strength = float(
-            sum(item.source_occurrences * item.target_occurrences for item in evidence)
-        )
-        if relationship.document_count != document_count:
-            relationship.document_count = document_count
-        if relationship.strength != strength:
-            relationship.strength = strength

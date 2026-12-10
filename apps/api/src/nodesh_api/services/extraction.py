@@ -1,15 +1,20 @@
 """Text extraction for supported source document formats with strict security safeguards."""
 
 import csv
+from collections.abc import Iterator
+from dataclasses import replace
+from itertools import chain, islice
 import io
 from pathlib import Path
 import re
+from typing import Literal
 import zipfile
 
-from docx import Document as DocxDocument
-from pypdf import PdfReader
-
 from nodesh_api.config import get_settings
+from nodesh_api.schemas.source import SourceCell, SourceLocation, SourceSpan, SourceTriple
+from nodesh_api.services.ocr import IMAGE_MEDIA_TYPES, LocalOCR, image_size
+from nodesh_api.services.pdf_extraction import extract_pdf
+from nodesh_api.services.source_passages import ParsedDocument, ParsedPassage, bounded_passages, text_passages, word_passages
 
 
 class TextExtractionError(ValueError):
@@ -168,184 +173,163 @@ def _map_header_to_predicate(header: str) -> tuple[str, str]:
     return ("{S} is associated with {O}.", "co_occurs_with")
 
 
-def _extract_csv_text(raw_text: str) -> str:
-    """Parse CSV text into semantically structured SPO sentences for NLP concept extraction."""
-    if not raw_text.strip():
-        return ""
+_CSV_NUMBER = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*([^\d\s].*)?$")
+_CSV_HEADER_UNIT = re.compile(r"[\[(]([^]())]+)[])]\s*$")
+CsvHeaderMode = Literal["auto", "header", "none"]
+SOURCE_HEADERS = {"source", "subject", "from", "head", "node1", "node_1", "src", "entity1", "entity_1"}
+TARGET_HEADERS = {"target", "object", "to", "tail", "node2", "node_2", "dst", "entity2", "entity_2"}
+PREDICATE_HEADERS = {"relationship", "predicate", "relation", "type", "rel", "edge", "label", "link"}
+ID_HEADERS = {"id", "uuid", "no", "num", "number", "index", "#", "row_id", "key", "_id"}
+SUBJECT_HEADERS = {"name", "person", "employee", "project", "title", "term", "concept", "product", "item", "patient", "condition"}
 
-    sample = raw_text[:4096]
+
+def _csv_cells(row: list[str], headers: list[str], supporting: set[int]) -> tuple[list[SourceCell], bool]:
+    remaining = 16_000
+    cells = []
+    columns = sorted(supporting) + sorted(set(range(min(128, len(row)))) - supporting)
+    for index in columns:
+        if index >= len(row):
+            continue
+        header = headers[index][:180] if index < len(headers) else None
+        value = row[index]
+        excerpt = value[:min(remaining, 2048)]
+        remaining -= len(excerpt)
+        number = _CSV_NUMBER.fullmatch(value.strip())
+        header_unit = _CSV_HEADER_UNIT.search(header or "")
+        cells.append(SourceCell(
+            column=index + 1, header=header, text=excerpt,
+            value=number[1] if number and len(number[1]) <= 64 else None,
+            unit=(number[2] or (header_unit[1] if header_unit else ""))[:120] or None if number else None,
+        ))
+    truncated = len(cells) != len(row) or any(len(cell.text) != len(row[cell.column - 1]) for cell in cells)
+    return sorted(cells, key=lambda cell: cell.column), truncated
+
+
+def _csv_passages(raw_text: str, header_mode: CsvHeaderMode) -> Iterator[ParsedPassage]:
     try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
-    except Exception:
+        dialect = csv.Sniffer().sniff(raw_text[:4096], delimiters=",\t;|")
+    except csv.Error:
         dialect = csv.excel
+    reader = csv.reader(io.StringIO(raw_text), dialect)
+    records = ((number, row) for number, row in enumerate(reader, 1) if any(cell.strip() for cell in row))
+    preview = list(islice(records, 1))
+    if not preview:
+        return
+    first = [cell.strip() for cell in preview[0][1]]
+    names = {cell.casefold() for cell in first}
+    recognized = bool((names & SOURCE_HEADERS and names & TARGET_HEADERS) or (
+        len(first) > 1 and (first[0].casefold() in SUBJECT_HEADERS | ID_HEADERS
+                            or all(_map_header_to_predicate(name)[1] != "co_occurs_with" for name in names))
+    ))
+    has_header = header_mode == "header" or (header_mode == "auto" and recognized)
+    headers = first if has_header else []
+    names = [header.casefold() for header in headers]
+    source = target = predicate = None
+    for index, header in enumerate(names):
+        if header in SOURCE_HEADERS:
+            source = index
+        elif header in TARGET_HEADERS:
+            target = index
+        elif header in PREDICATE_HEADERS:
+            predicate = index
+    primary = next((index for index, header in enumerate(names) if header not in ID_HEADERS), 0)
 
-    try:
-        reader = csv.reader(io.StringIO(raw_text), dialect)
-        rows = [row for row in reader if any(cell.strip() for cell in row)]
-    except Exception:
-        reader = csv.reader(io.StringIO(raw_text))
-        rows = [row for row in reader if any(cell.strip() for cell in row)]
+    for number, row in chain(preview[1:] if has_header else preview, records):
+        statements = []
+        triple = None
+        if source is not None and target is not None:
+            if max(source, target) < len(row):
+                left, right = row[source].strip(), row[target].strip()
+                if not _is_numeric_or_trivial(left) and not _is_numeric_or_trivial(right):
+                    value = row[predicate].strip() if predicate is not None and predicate < len(row) else ""
+                    columns = [source, target]
+                    if value and predicate is not None:
+                        columns.append(predicate)
+                    relation = value or "relates to"
+                    triple = SourceTriple(source=left, predicate=relation, target=right)
+                    statements.append((_format_triple_sentence(left, relation, right), columns))
+        elif has_header:
+            subject = row[primary].strip() if primary < len(row) else ""
+            if not _is_numeric_or_trivial(subject):
+                for index, cell in enumerate(row[:len(headers)]):
+                    if index == primary or _is_numeric_or_trivial(cell.strip()):
+                        continue
+                    template, _ = _map_header_to_predicate(headers[index])
+                    for value in _split_multivalue(cell):
+                        if not _is_numeric_or_trivial(value):
+                            sentence = template.format(S=subject, O=value)
+                            statements.append((sentence if sentence.endswith(".") else sentence + ".", [primary, index]))
+        else:
+            values = [(index, cell.strip()) for index, cell in enumerate(row) if not _is_numeric_or_trivial(cell.strip())]
+            if values:
+                left = values[0][1]
+                sentence = f"{left} is associated with {', '.join(value for _, value in values[1:])}." if len(values) > 1 else left + "."
+                statements.append((sentence, [index for index, _ in values]))
 
-    if not rows:
-        return ""
-
-    first_row = [c.strip() for c in rows[0]]
-    header_lower = [c.lower() for c in first_row]
-
-    has_header = (
-        len(rows) > 1
-        and len(first_row) > 1
-        and all(len(c) > 0 for c in first_row)
-        and not any(c.replace(".", "", 1).replace("-", "", 1).isdigit() for c in first_row)
-    )
-
-    if not has_header:
-        # Headerless rows: join cells into relational phrases per row
-        row_blocks: list[str] = []
-        for row in rows:
-            clean_cells = [c.strip() for c in row if c.strip() and not _is_numeric_or_trivial(c.strip())]
-            if len(clean_cells) >= 2:
-                primary = clean_cells[0]
-                rest = ", ".join(clean_cells[1:])
-                row_blocks.append(f"{primary} is associated with {rest}.")
-            elif clean_cells:
-                row_blocks.append(clean_cells[0] + ".")
-        return "\n\n".join(row_blocks)
-
-    # 1. Check if Schema is Direct Graph Triples / Edge List
-    src_idx: int | None = None
-    tgt_idx: int | None = None
-    rel_idx: int | None = None
-
-    for i, h in enumerate(header_lower):
-        if h in {"source", "subject", "from", "head", "node1", "node_1", "src", "entity1", "entity_1"}:
-            src_idx = i
-        elif h in {"target", "object", "to", "tail", "node2", "node_2", "dst", "entity2", "entity_2"}:
-            tgt_idx = i
-        elif h in {"relationship", "predicate", "relation", "type", "rel", "edge", "label", "link"}:
-            rel_idx = i
-
-    if src_idx is not None and tgt_idx is not None:
-        triple_sentences: list[str] = []
-        for row in rows[1:]:
-            if src_idx >= len(row) or tgt_idx >= len(row):
-                continue
-            src = row[src_idx].strip()
-            tgt = row[tgt_idx].strip()
-            if not src or not tgt or _is_numeric_or_trivial(src) or _is_numeric_or_trivial(tgt):
-                continue
-            rel = (
-                row[rel_idx].strip()
-                if rel_idx is not None and rel_idx < len(row) and row[rel_idx].strip()
-                else "relates to"
-            )
-            triple_sentences.append(_format_triple_sentence(src, rel, tgt))
-        return "\n\n".join(triple_sentences)
-
-    # 2. Schema is Entity-Attribute / Tabular Data
-    # Determine the primary entity column (first non-numeric, non-ID column)
-    id_headers = {"id", "uuid", "no", "num", "number", "index", "#", "row_id", "key", "_id"}
-    primary_idx = 0
-    for i, h in enumerate(header_lower):
-        if h not in id_headers:
-            primary_idx = i
-            break
-
-    paragraph_blocks: list[str] = []
-    header = first_row
-
-    for row in rows[1:]:
-        if primary_idx >= len(row):
-            continue
-        primary_entity = row[primary_idx].strip()
-        if not primary_entity or _is_numeric_or_trivial(primary_entity):
-            continue
-
-        row_statements: list[str] = []
-        for i, cell in enumerate(row):
-            if i == primary_idx or i >= len(header):
-                continue
-            cell_val = cell.strip()
-            if not cell_val or _is_numeric_or_trivial(cell_val):
-                continue
-
-            col_header = header[i]
-            template, _ = _map_header_to_predicate(col_header)
-
-            values = _split_multivalue(cell_val)
-            for val in values:
-                if not _is_numeric_or_trivial(val):
-                    stmt = template.format(S=primary_entity, O=val)
-                    if not stmt.endswith("."):
-                        stmt += "."
-                    row_statements.append(stmt)
-
-        if row_statements:
-            paragraph_blocks.append(" ".join(row_statements))
-
-    return "\n\n".join(paragraph_blocks) if paragraph_blocks else raw_text
+        if not statements:
+            statements = [(" | ".join(cell.strip() for cell in row if cell.strip()), [])]
+        parts = []
+        spans = []
+        offset = 0
+        for statement, indexes in statements:
+            parts.append(statement)
+            if indexes:
+                spans.append(SourceSpan(start=offset, end=offset + len(statement), columns=[index + 1 for index in indexes]))
+            offset += len(statement) + 1
+        cells, truncated = _csv_cells(row, headers, {column - 1 for span in spans for column in span.columns})
+        yield ParsedPassage(" ".join(parts), SourceLocation(kind="csv_row", row=number, columns=cells,
+                                                           columns_truncated=truncated, spans=spans, triple=triple))
 
 
-def extract_text(path: Path, media_type: str) -> str:
+def extract_document(path: Path, media_type: str, *, csv_header_mode: CsvHeaderMode = "auto") -> ParsedDocument:
     settings = get_settings()
-    extracted = ""
+    max_chars = settings.max_extracted_characters
 
     try:
         if media_type == "application/pdf":
-            reader = PdfReader(path)
-            max_pages = settings.max_pdf_pages
-            pages_to_extract = (
-                reader.pages[:max_pages] if len(reader.pages) > max_pages else reader.pages
-            )
-            extracted = "\n".join(page.extract_text() or "" for page in pages_to_extract)
+            return extract_pdf(path, settings)
 
-        elif media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-            # Decompression bomb and zip bomb inspection
-            with zipfile.ZipFile(path, "r") as zf:
-                compressed_size = sum(info.compress_size for info in zf.infolist())
-                uncompressed_size = sum(info.file_size for info in zf.infolist())
-                max_uncompressed = settings.max_docx_uncompressed_bytes
+        if media_type in IMAGE_MEDIA_TYPES:
+            width, height = image_size(path)
+            if width < 1 or height < 1 or width * height > settings.max_ocr_pixels:
+                raise TextExtractionError(f"Images must contain at most {settings.max_ocr_pixels:,} pixels.")
+            ocr = LocalOCR(pdf=False, max_pages=min(1, settings.max_ocr_pages),
+                           timeout_seconds=settings.ocr_timeout_seconds, max_pixels=settings.max_ocr_pixels)
+            result = ocr.read(path)
+            text = result.text[:max_chars] if result else ""
+            passages = (ParsedPassage(text, SourceLocation(kind="image", method="ocr",
+                            regions=[region for region in result.regions if region.end <= max_chars])),) if result else ()
+            return ParsedDocument(text, passages, page_count=1, pages_processed=1,
+                                  truncated=bool(result and len(result.text) > max_chars), ocr_coverage=ocr.coverage)
 
-                if uncompressed_size > max_uncompressed:
+        if media_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+            # Inspect archive dimensions before expanding the document XML.
+            with zipfile.ZipFile(path) as archive:
+                compressed_size = sum(info.compress_size for info in archive.infolist())
+                uncompressed_size = sum(info.file_size for info in archive.infolist())
+                if uncompressed_size > settings.max_docx_uncompressed_bytes:
                     raise TextExtractionError(
-                        f"DOCX uncompressed size ({uncompressed_size} bytes) exceeds limit of {max_uncompressed} bytes"
+                        f"DOCX uncompressed size ({uncompressed_size} bytes) exceeds limit of {settings.max_docx_uncompressed_bytes} bytes"
                     )
-                if (
-                    compressed_size > 0
-                    and (uncompressed_size / compressed_size) > 10.0
-                    and uncompressed_size > 1024 * 1024
-                ):
-                    raise TextExtractionError(
-                        "DOCX compression ratio exceeds safety threshold (potential zip bomb)"
-                    )
+                if compressed_size and uncompressed_size > 1024 * 1024 and uncompressed_size / compressed_size > 10:
+                    raise TextExtractionError("DOCX compression ratio exceeds safety threshold (potential zip bomb)")
+            return bounded_passages(word_passages(path), max_chars)
 
-            extracted = "\n".join(paragraph.text for paragraph in DocxDocument(path).paragraphs)
+        if media_type in {"text/plain", "text/markdown"}:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            located = bounded_passages(text_passages(raw[:max_chars], markdown=media_type == "text/markdown"), max_chars)
+            return replace(located, text=raw[:max_chars] if not located.truncated else located.text,
+                           truncated=len(raw) > max_chars or located.truncated)
 
-        elif media_type in {"text/plain", "text/markdown"}:
-            try:
-                extracted = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                extracted = path.read_text(encoding="utf-8", errors="replace")
+        if media_type in {"text/csv", "application/csv", "application/vnd.ms-excel"}:
+            with path.open(encoding="utf-8-sig", errors="replace", newline="") as source:
+                return bounded_passages(_csv_passages(source.read(), csv_header_mode), max_chars)
 
-        elif media_type in {"text/csv", "application/csv", "application/vnd.ms-excel"}:
-            try:
-                raw_text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                raw_text = path.read_text(encoding="utf-8", errors="replace")
-
-            extracted = _extract_csv_text(raw_text)
-
-        else:
-            raise TextExtractionError("The document format is not supported")
-
+        raise TextExtractionError("The document format is not supported")
     except TextExtractionError:
         raise
+    except (ValueError, OSError) as error:
+        message = str(error) if media_type in IMAGE_MEDIA_TYPES and isinstance(error, ValueError) else "The document could not be read"
+        raise TextExtractionError(message) from error
     except Exception as error:
         raise TextExtractionError("The document could not be read") from error
-
-    # Enforce global character ceiling to prevent downstream NLP / graph explosion
-    max_chars = settings.max_extracted_characters
-    if len(extracted) > max_chars:
-        extracted = extracted[:max_chars]
-
-    return extracted

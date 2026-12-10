@@ -104,3 +104,42 @@ def test_tfidf_ranking_downweights_common_fillers() -> None:
     assert "project" in c_map
     assert c_map["fastapi"].tfidf_score > c_map["project"].tfidf_score
 
+
+def test_extracts_heading_phrases_and_preserves_technical_spellings() -> None:
+    candidates = extract_concepts(
+        "# Retrieval Pipeline\n\nC++ uses C#. Node.js uses PostgreSQL.\n\n"
+        "Pipeline connects sources. Pipeline connects evidence.",
+        use_tfidf=True,
+    )
+    names = {candidate.name for candidate in candidates}
+    assert {"retrieval pipeline", "C++", "C#", "Node.js"} <= names
+    heading = next(candidate for candidate in candidates if candidate.name == "retrieval pipeline")
+    assert heading.occurrence_count == 1
+
+
+def test_explicit_acronym_links_documents_without_conflating_conflicting_expansions(client: TestClient) -> None:
+    workspace_id = create_workspace(client)
+    base = f"/api/v1/workspaces/{workspace_id}"
+    upload_text_document(client, workspace_id, "definition.txt", "Retrieval Augmented Generation (RAG) uses Harbor.")
+    upload_text_document(client, workspace_id, "notes.txt", "RAG uses Falcon.")
+
+    analysis = client.post(f"{base}/analyze").json()
+    retrieval = next(concept for concept in analysis["concepts"] if concept["name"] == "retrieval augmented generation")
+    assert retrieval["source_documents"] == ["definition.txt", "notes.txt"]
+    assert retrieval["aliases"] == ["rag"]
+    assert all(concept["name"] != "rag" for concept in analysis["concepts"])
+    edge = next(
+        edge for edge in analysis["relationships"]
+        if edge["source_concept_id"] == retrieval["id"] and edge["target_name"] == "falcon"
+    )
+    assert edge["relationship_type"] == "uses"
+    assert client.get(f"{base}/relationships/{edge['id']}/evidence").json()[0]["snippet"] == "RAG uses Falcon."
+
+    upload_text_document(client, workspace_id, "other.txt", "Red Amber Green (RAG) uses Granite.")
+    concepts = client.post(f"{base}/analyze").json()["concepts"]
+    by_name = {concept["name"]: concept for concept in concepts}
+    assert by_name["retrieval augmented generation"]["id"] == retrieval["id"]
+    assert by_name["retrieval augmented generation"]["source_documents"] == ["definition.txt"]
+    assert by_name["red amber green"]["source_documents"] == ["other.txt"]
+    assert by_name["rag"]["source_documents"] == ["notes.txt"]
+

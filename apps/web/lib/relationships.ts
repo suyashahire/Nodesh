@@ -60,6 +60,11 @@ export type RelationshipEvidence = {
   source_occurrences: number;
   target_occurrences: number;
   snippet: string;
+  passage_id?: string | null;
+  page_number?: number | null;
+  passage_start?: number | null;
+  passage_end?: number | null;
+  location?: SourceLocation | null;
 };
 
 export function formatPredicate(predicate?: string): string {
@@ -147,3 +152,4 @@ export async function getRelationshipEvidence({
     ),
   );
 }
+import type { SourceLocation } from "./source";
