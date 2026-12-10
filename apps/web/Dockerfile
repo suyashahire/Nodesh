@@ -13,6 +13,7 @@ ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL \
     NODE_ENV=production
 
 RUN npm run build:web
+RUN npm prune --omit=dev
 
 RUN chown -R node:node /app/apps/web/.next
 USER node
